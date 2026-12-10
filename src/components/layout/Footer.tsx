@@ -4,6 +4,11 @@ import { LogoLockup } from '@/components/brand/Logo';
 import type { Destination } from '@/types';
 import { site } from '@/lib/site';
 
+// Cap visual para a coluna Destinos do footer — a lista completa de destinos
+// reais (vinda da API/repository, sem cidades fixas no código) continua
+// acessível via "Ver todos os destinos".
+const FOOTER_DESTINATION_LIMIT = 6;
+
 export function Footer({ destinations }: { destinations: Destination[] }) {
   const year = new Date().getFullYear();
 
@@ -13,48 +18,58 @@ export function Footer({ destinations }: { destinations: Destination[] }) {
         <div>
           <LogoLockup size={36} onDark />
           <p className="mt-4 max-w-xs text-sm text-white/70">
-            Passeios náuticos de operadores locais, reunidos em um só lugar.
+            Passeios e experiências em diferentes destinos, reunidos em um só lugar.
           </p>
         </div>
+
+        <nav aria-label="Explorar">
+          <h2 className="font-display text-sm font-bold uppercase tracking-[0.16em] text-white/60">
+            Explorar
+          </h2>
+          <ul className="mt-4 space-y-2 text-sm">
+            <li>
+              <Link href={routes.tours()} className="text-white/80 transition-colors duration-150 hover:text-white">
+                Todos os passeios
+              </Link>
+            </li>
+            <li>
+              <Link href={routes.destinations()} className="text-white/80 transition-colors duration-150 hover:text-white">
+                Todos os destinos
+              </Link>
+            </li>
+            <li>
+              <Link href={routes.category('passeio_privativo')} className="text-white/80 transition-colors duration-150 hover:text-white">
+                Passeios privativos
+              </Link>
+            </li>
+            <li>
+              <Link href={routes.category('passeio_compartilhado')} className="text-white/80 transition-colors duration-150 hover:text-white">
+                Passeios compartilhados
+              </Link>
+            </li>
+            <li>
+              <Link href={routes.howItWorks()} className="text-white/80 transition-colors duration-150 hover:text-white">
+                Como funciona
+              </Link>
+            </li>
+          </ul>
+        </nav>
 
         <nav aria-label="Destinos">
           <h2 className="font-display text-sm font-bold uppercase tracking-[0.16em] text-white/60">
             Destinos
           </h2>
           <ul className="mt-4 space-y-2 text-sm">
-            {destinations.map((destination) => (
+            {destinations.slice(0, FOOTER_DESTINATION_LIMIT).map((destination) => (
               <li key={destination.slug}>
-                <Link href={routes.destination(destination.slug)} className="text-white/80 hover:text-white">
+                <Link href={routes.destination(destination.slug)} className="text-white/80 transition-colors duration-150 hover:text-white">
                   Passeios em {destination.name}
                 </Link>
               </li>
             ))}
-          </ul>
-        </nav>
-
-        <nav aria-label="Navegar">
-          <h2 className="font-display text-sm font-bold uppercase tracking-[0.16em] text-white/60">
-            Navegar
-          </h2>
-          <ul className="mt-4 space-y-2 text-sm">
             <li>
-              <Link href={routes.tours()} className="text-white/80 hover:text-white">
-                Todos os passeios
-              </Link>
-            </li>
-            <li>
-              <Link href={routes.destinations()} className="text-white/80 hover:text-white">
-                Todos os destinos
-              </Link>
-            </li>
-            <li>
-              <Link href={routes.category('privativo')} className="text-white/80 hover:text-white">
-                Passeios privativos
-              </Link>
-            </li>
-            <li>
-              <Link href={routes.category('por-do-sol')} className="text-white/80 hover:text-white">
-                Pôr do sol
+              <Link href={routes.destinations()} className="font-semibold text-sea-light transition-colors duration-150 hover:text-white">
+                Ver todos os destinos →
               </Link>
             </li>
           </ul>
@@ -62,18 +77,12 @@ export function Footer({ destinations }: { destinations: Destination[] }) {
 
         <div>
           <h2 className="font-display text-sm font-bold uppercase tracking-[0.16em] text-white/60">
-            Para operadores
+            Tecnologia
           </h2>
-          <p className="mt-4 text-sm text-white/70">
-            Quem opera passeios usa o NauticFlow para gerenciar embarcações, saídas e reservas, e
-            publica no {site.name} para vender direto ao turista.
+          <p className="mt-4 text-sm text-white/80">
+            Um produto desenvolvido pela <span className="font-semibold text-white">Castro Compny</span>
           </p>
-          <a
-            href="https://nauticflow.com.br"
-            className="mt-4 inline-flex rounded-full bg-white/10 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-white/20"
-          >
-            Conhecer o NauticFlow
-          </a>
+          <p className="mt-1 text-xs text-white/50">Agência de tecnologia</p>
         </div>
       </div>
 

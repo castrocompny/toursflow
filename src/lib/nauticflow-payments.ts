@@ -1,5 +1,6 @@
 import 'server-only';
-import type { NauticFlowBookingPaymentView } from '@/types/payment';
+import type { NauticFlowBookingPaymentView, NauticFlowPaymentAttempt } from '@/types/payment';
+import type { NauticFlowBookingPaymentView, NauticFlowPaymentCreation } from '@/types/payment';
 import { PaymentApiError, isKnownPaymentErrorCode } from './payment-errors';
 import { getPaymentErrorMessage } from './payment-error-messages';
 
@@ -15,25 +16,29 @@ import { getPaymentErrorMessage } from './payment-error-messages';
 
 const TIMEOUT_MS = 8000;
 
-interface NauticFlowPaymentSuccessEnvelope {
-  data: NauticFlowBookingPaymentView;
+interface NauticFlowPaymentSuccessEnvelope<T> {
+  data: T;
 }
+const PIX_CREATION_TIMEOUT_MS = 55_000;
+const PAYMENT_STATUS_TIMEOUT_MS = 8_000;
 
 interface NauticFlowPaymentErrorEnvelope {
   error?: { code?: string };
 }
 
-async function callNauticFlow(
+async function callNauticFlow<T>(
   method: 'GET' | 'POST',
   url: string,
   secret: string,
   headers: Record<string, string>,
   body?: unknown,
-): Promise<NauticFlowBookingPaymentView> {
+): Promise<T> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timeoutMs = method === 'POST' ? PIX_CREATION_TIMEOUT_MS : PAYMENT_STATUS_TIMEOUT_MS;
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   let response: Response;
+  let responseBody: unknown = null;
   try {
     response = await fetch(url, {
       method,
@@ -45,6 +50,11 @@ async function callNauticFlow(
       signal: controller.signal,
       cache: 'no-store',
     });
+    // O mesmo prazo cobre tanto a espera pelos cabeçalhos quanto a leitura do JSON.
+    const contentType = response.headers.get('content-type') ?? '';
+    if (contentType.includes('application/json')) {
+      responseBody = await response.json();
+    }
   } catch (error) {
     throw new PaymentApiError(
       503,
@@ -54,18 +64,6 @@ async function callNauticFlow(
     );
   } finally {
     clearTimeout(timeout);
-  }
-
-  const contentType = response.headers.get('content-type') ?? '';
-  let responseBody: unknown = null;
-  if (contentType.includes('application/json')) {
-    try {
-      responseBody = await response.json();
-    } catch (error) {
-      throw new PaymentApiError(503, 'PAYMENT_SERVICE_UNAVAILABLE', 'Resposta inválida do serviço de pagamento.', {
-        cause: error,
-      });
-    }
   }
 
   if (!response.ok) {
@@ -79,7 +77,8 @@ async function callNauticFlow(
     throw new PaymentApiError(response.status, code, getPaymentErrorMessage(code));
   }
 
-  const success = responseBody as NauticFlowPaymentSuccessEnvelope | null;
+  const success = responseBody as NauticFlowPaymentSuccessEnvelope<T> | null;
+  const success = responseBody as { data?: T } | null;
   if (!success?.data) {
     throw new PaymentApiError(503, 'PAYMENT_SERVICE_UNAVAILABLE', 'Resposta inesperada do serviço de pagamento.');
   }
@@ -96,16 +95,25 @@ function requireConfig(): { baseUrl: string; secret: string } {
   return { baseUrl: baseUrl.replace(/\/+$/, ''), secret };
 }
 
-/** `POST /api/marketplace/bookings/{bookingId}/payment` — body sempre `{ paymentMethod: "pix" }`, nunca `amount`. */
+/**
+ * `POST /api/marketplace/bookings/{bookingId}/payment` — body sempre
+ * `{ paymentMethod: "pix" }`, nunca `amount`. Devolve a TENTATIVA, não a
+ * view da reserva (ver `src/types/payment.ts`).
+ */
 export async function createNauticFlowPayment(
   bookingId: string,
   idempotencyKey: string,
   clientKey: string,
-): Promise<NauticFlowBookingPaymentView> {
+): Promise<NauticFlowPaymentAttempt> {
   const { baseUrl, secret } = requireConfig();
   const url = `${baseUrl}/api/marketplace/bookings/${bookingId}/payment`;
 
-  return callNauticFlow(
+  return callNauticFlow<NauticFlowPaymentAttempt>(
+): Promise<NauticFlowPaymentCreation> {
+  const { baseUrl, secret } = requireConfig();
+  const url = `${baseUrl}/api/marketplace/bookings/${bookingId}/payment`;
+
+  return callNauticFlow<NauticFlowPaymentCreation>(
     'POST',
     url,
     secret,
@@ -126,7 +134,25 @@ export async function getNauticFlowBookingStatus(
   const { baseUrl, secret } = requireConfig();
   const url = `${baseUrl}/api/marketplace/bookings/${bookingId}`;
 
-  return callNauticFlow('GET', url, secret, {
+  return callNauticFlow<NauticFlowBookingPaymentView>('GET', url, secret, {
     'X-ToursFlow-Client-Key': clientKey,
   });
+}
+
+/**
+ * Junta a tentativa do POST com a view autoritativa do GET feito logo em
+ * seguida. Status/booking/valores vêm sempre do GET; o Pix da tentativa só
+ * entra como fallback quando o GET não trouxe QR (ex.: falha pontual ao
+ * reconsultar o QR no Asaas), o pagamento ainda está `pending` e o hold
+ * ainda vale pelo relógio do servidor — nunca reexibe QR de hold vencido.
+ */
+export function mergePaymentAttemptIntoView(
+  attempt: NauticFlowPaymentAttempt,
+  view: NauticFlowBookingPaymentView,
+  now: number = Date.now(),
+): NauticFlowBookingPaymentView {
+  const payment = view.payment ?? { status: attempt.status, method: attempt.paymentMethod };
+  const holdStillValid = Boolean(view.holdExpiresAt) && new Date(view.holdExpiresAt).getTime() > now;
+  const pix = view.pix ?? (payment.status === 'pending' && holdStillValid ? attempt.pix : undefined);
+  return { ...view, payment, pix };
 }

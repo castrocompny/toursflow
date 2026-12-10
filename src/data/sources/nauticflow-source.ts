@@ -37,8 +37,14 @@ import { centsToReais } from '@/lib/format';
 import { categoriesVitrine, genericCategoryVitrine } from '@/data/vitrine/categories';
 import { destinationsVitrine, genericDestinationVitrine } from '@/data/vitrine/destinations';
 
-/** Conteúdo (passeios, destinos, categorias) — muda pouco, cache moderado. */
-const CONTENT_REVALIDATE_SECONDS = 300;
+/**
+ * Taxonomia (destinos, categorias) — muda raramente, cache moderado ainda
+ * faz sentido aqui. Passeios (listTours/getTour) NÃO usam mais isto --
+ * publicar/despublicar/editar no NauticFlow precisa refletir na próxima
+ * requisição, nunca esperar até 5 minutos de ISR (ver DOCUMENTACAO.md /
+ * docs/DECISAO-REALTIME-CATALOGO.md).
+ */
+const TAXONOMY_REVALIDATE_SECONDS = 300;
 
 class NotFoundError extends Error {}
 
@@ -81,6 +87,17 @@ async function fetchJson<T>(
         : { next: { revalidate: options.revalidate } }),
     });
   } catch (error) {
+    // O Next.js sinaliza "esta rota precisa ser dinâmica" (fetch no-store
+    // durante uma tentativa de pré-renderização estática, ex.: build ou
+    // generateStaticParams) lançando um erro especial com
+    // `digest === 'DYNAMIC_SERVER_USAGE'` -- precisa atravessar sem ser
+    // embrulhado, senão o Next perde o sinal, trata como falha de rede de
+    // verdade e quebra o build em vez de simplesmente renderizar a rota
+    // sob demanda (foi exatamente o que aconteceu ao trocar listTours()/
+    // getTour() de ISR pra no-store, ver DOCUMENTACAO.md).
+    if (error instanceof Error && (error as { digest?: unknown }).digest === 'DYNAMIC_SERVER_USAGE') {
+      throw error;
+    }
     throw new DataSourceError(`Falha de rede ao chamar a API do NauticFlow (${path})`, { cause: error });
   } finally {
     clearTimeout(timeout);
@@ -164,6 +181,7 @@ interface NauticFlowDepartureDTO {
   departsAt: string;
   priceCents: number;
   priceType: string;
+  availableSpots: number;
   soldOut: boolean;
 }
 
@@ -400,12 +418,20 @@ function mapTourDetail(
 }
 
 function mapDeparture(dto: NauticFlowDepartureDTO, tourId: string): Departure {
+  // Defensivo mesmo com o contrato confirmado (mesmo padrão do resto do
+  // arquivo): nunca repassa um valor NaN/undefined/negativo pro resto do
+  // app caso a API responda algo inesperado.
+  const availableSpots =
+    typeof dto.availableSpots === 'number' && Number.isFinite(dto.availableSpots)
+      ? Math.max(0, Math.round(dto.availableSpots))
+      : 0;
   return {
     id: dto.id,
     tourId,
     departsAt: dto.departsAt,
     price: centsToReais(dto.priceCents),
     priceType: mapPriceType(dto.priceType),
+    availableSpots,
     soldOut: Boolean(dto.soldOut),
   };
 }
@@ -418,7 +444,7 @@ async function listDestinations(): Promise<Destination[]> {
   const response = await fetchJson<ListEnvelope<NauticFlowDestinationDTO>>(
     '/api/public/destinations',
     undefined,
-    { revalidate: CONTENT_REVALIDATE_SECONDS },
+    { revalidate: TAXONOMY_REVALIDATE_SECONDS },
   );
   return response.data.map(mapDestinationDTO);
 }
@@ -432,7 +458,7 @@ async function listCategories(): Promise<Category[]> {
   const response = await fetchJson<ListEnvelope<NauticFlowCategoryDTO>>(
     '/api/public/categories',
     undefined,
-    { revalidate: CONTENT_REVALIDATE_SECONDS },
+    { revalidate: TAXONOMY_REVALIDATE_SECONDS },
   );
   return response.data.map(mapCategoryDTO);
 }
@@ -456,6 +482,12 @@ async function listTours(filters: TourFilters = {}): Promise<TourListResult> {
   // aceitos na URL (mesmo tratamento honesto já usado para `date`: não
   // filtram, mas também não escondem resultado nenhum), nunca buscamos
   // tudo para filtrar isso em JS.
+  // Catálogo (publicar/despublicar/editar no NauticFlow) precisa refletir na
+  // PRÓXIMA requisição, nunca esperar um intervalo de ISR -- no-store, não
+  // cache moderado. Isso também tira esta rota de renderização estática
+  // automaticamente (Next.js trata qualquer fetch no-store como sinal de
+  // dynamic rendering) -- por isso nenhuma página que chama listTours()
+  // precisa de `export const dynamic = 'force-dynamic'` próprio.
   const response = await fetchJson<ListEnvelope<NauticFlowTourListItemDTO>>(
     '/api/public/tours',
     {
@@ -464,7 +496,7 @@ async function listTours(filters: TourFilters = {}): Promise<TourListResult> {
       page: filters.page,
       limit: filters.limit,
     },
-    { revalidate: CONTENT_REVALIDATE_SECONDS },
+    { revalidate: false },
   );
 
   return {
@@ -483,10 +515,12 @@ async function getTour(destinationSlug: string, tourSlug: string): Promise<TourW
   try {
     // Confirmado contra payload real: o detalhe também vem envelopado em
     // `{ data: {...} }`, igual às listagens — não é o objeto direto.
+    // Mesmo motivo de listTours() acima -- edição/despublicação de um
+    // passeio já publicado precisa aparecer na próxima requisição, sem ISR.
     const response = await fetchJson<{ data: NauticFlowTourDetailDTO }>(
       `/api/public/tours/${encodeURIComponent(tourSlug)}`,
       undefined,
-      { revalidate: CONTENT_REVALIDATE_SECONDS },
+      { revalidate: false },
     );
     dto = response.data;
   } catch (error) {
@@ -503,12 +537,21 @@ async function getTour(destinationSlug: string, tourSlug: string): Promise<TourW
 async function listDepartures(tourSlug: string): Promise<Departure[]> {
   // Disponibilidade nunca cacheia (revalidate: false = no-store): preço e
   // vaga têm que refletir o estado real no momento em que a página carrega.
-  const response = await fetchJson<ListEnvelope<NauticFlowDepartureDTO>>(
-    `/api/public/tours/${encodeURIComponent(tourSlug)}/departures`,
-    undefined,
-    { revalidate: false },
-  );
-  return response.data.map((item) => mapDeparture(item, tourSlug));
+  try {
+    const response = await fetchJson<ListEnvelope<NauticFlowDepartureDTO>>(
+      `/api/public/tours/${encodeURIComponent(tourSlug)}/departures`,
+      undefined,
+      { revalidate: false },
+    );
+    return response.data.map((item) => mapDeparture(item, tourSlug));
+  } catch (error) {
+    // Mesmo tratamento de getTour(): passeio inexistente é lista vazia, não
+    // erro — mantém o contrato de ToursDataSource (e o comportamento do
+    // mock) igual para os dois, o que a página de detalhe depende para
+    // buscar tour/departures em paralelo sem perder o notFound() de tour null.
+    if (error instanceof NotFoundError) return [];
+    throw error;
+  }
 }
 
 async function listFeaturedTours(limit = 6): Promise<TourWithRelations[]> {

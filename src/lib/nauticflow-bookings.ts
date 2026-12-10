@@ -1,5 +1,7 @@
 import 'server-only';
 import type { BookingRequestInput, NauticFlowBookingResponseData } from '@/types/booking';
+import { MARKETPLACE_CANCELLATION_POLICY, type MarketplaceCancellationPolicy } from './marketplace-cancellation-policy';
+import { MARKETPLACE_CANCELLATION_POLICY } from './marketplace-cancellation-policy';
 import { BookingApiError, isKnownBookingErrorCode } from './booking-errors';
 import { getBookingErrorMessage } from './booking-error-messages';
 
@@ -43,6 +45,7 @@ export async function createNauticFlowBooking(
   input: BookingRequestInput,
   idempotencyKey: string,
   clientKey: string,
+  marketplacePolicy: MarketplaceCancellationPolicy = MARKETPLACE_CANCELLATION_POLICY,
 ): Promise<NauticFlowBookingResult> {
   const baseUrl = process.env.NAUTICFLOW_API_URL;
   const secret = process.env.TOURSFLOW_API_SECRET;
@@ -62,6 +65,21 @@ export async function createNauticFlowBooking(
       email: input.customer.email,
       phone: input.customer.phone,
       ...(input.customer.cpf ? { cpf: input.customer.cpf } : {}),
+    },
+    marketplacePolicy: {
+      id: marketplacePolicy.id,
+      version: marketplacePolicy.version,
+      title: marketplacePolicy.title,
+      summary: marketplacePolicy.summary,
+      terms: [...marketplacePolicy.terms],
+    // Contrato NauticFlow §12: política do marketplace definida só no
+    // servidor, nunca a partir do corpo enviado pelo navegador.
+    marketplacePolicy: {
+      id: MARKETPLACE_CANCELLATION_POLICY.id,
+      version: MARKETPLACE_CANCELLATION_POLICY.version,
+      title: MARKETPLACE_CANCELLATION_POLICY.title,
+      summary: MARKETPLACE_CANCELLATION_POLICY.summary,
+      terms: [...MARKETPLACE_CANCELLATION_POLICY.terms],
     },
   };
 

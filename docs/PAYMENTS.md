@@ -1,7 +1,7 @@
 # Pagamento (Pix) — contrato real, wiring completo, publicado atrás de feature flag
 
 Data: 2026-09-02
-Status: **contrato real confirmado e implementado ponta a ponta (tipos, rotas internas, client server-only, client do navegador, UI, testes) — código publicado em `main`/produção (`217c5bc`), gate server-side confirmado ao vivo contra `https://toursflow.com.br` (`422 PAYMENT_PROVIDER_NOT_ENABLED`, sem chamada upstream). Nenhuma chamada real ao NauticFlow foi feita — `MARKETPLACE_PAYMENTS_ENABLED` está desligada lá e `PAYMENTS_UI_ENABLED` está travada em `false` no ToursFlow.** Fluxo transacional continua inatingível ao público.
+Status: **contrato real confirmado e implementado ponta a ponta (tipos, rotas internas, client server-only, client do navegador, UI, testes) — código publicado em `main`/produção (`217c5bc`), gate server-side confirmado ao vivo contra `https://toursflow.com.br` (`422 PAYMENT_PROVIDER_NOT_ENABLED`, sem chamada upstream). Nenhuma chamada real ao NauticFlow foi feita a partir do ToursFlow.** O estado das flags financeiras do NauticFlow em Production (`MARKETPLACE_PAYMENTS_ENABLED`, `MARKETPLACE_PAYMENTS_MODE`, `MARKETPLACE_WITHDRAWAL_PAYOUT_ENABLED`) deve ser confirmado diretamente no ambiente antes de qualquer E2E financeiro — não deve ser assumido a partir desta documentação ou de sessões anteriores. O ToursFlow permanece protegido por `PAYMENTS_UI_ENABLED = false` independentemente desse estado. Fluxo transacional continua inatingível ao público.
 
 ## Contrato real do NauticFlow
 
@@ -18,9 +18,11 @@ Content-Type: application/json
 ```
 
 **Nunca envia `amount`** — o NauticFlow recalcula o valor a partir da
-reserva (`bookingId`). Com `MARKETPLACE_PAYMENTS_ENABLED` desligada (hoje),
-falha com `PAYMENT_PROVIDER_NOT_ENABLED` antes de criar qualquer
-tentativa/cobrança.
+reserva (`bookingId`). Se `MARKETPLACE_PAYMENTS_ENABLED` estiver desligada
+no NauticFlow, a chamada falha com `PAYMENT_PROVIDER_NOT_ENABLED` antes de
+criar qualquer tentativa/cobrança — o estado atual dessa flag em Production
+deve ser confirmado diretamente no ambiente do NauticFlow, não assumido a
+partir desta documentação.
 
 ### Consultar status (polling)
 
@@ -30,10 +32,35 @@ Authorization: Bearer <TOURSFLOW_API_SECRET>
 X-ToursFlow-Client-Key: <HMAC-SHA256 do IP, calculado server-side>
 ```
 
-Somente leitura, sem `Idempotency-Key`. Os dois endpoints devolvem a
-mesma "view": `bookingId`, `bookingStatus`, `holdExpiresAt`, `quantity`,
-`priceCents`, `totalCents`, `payment: { status, method }` e `pix:
-{ payload, encodedImage?, expirationDate }` quando aplicável.
+Somente leitura, sem `Idempotency-Key`. Devolve a "view" da reserva:
+`bookingId`, `bookingStatus`, `holdExpiresAt`, `quantity`, `priceCents`,
+`totalCents`, `payment: { status, method }` e `pix: { payload,
+encodedImage?, expirationDate }` só enquanto o pagamento está pending E o
+hold ainda vale.
+
+**Correção (30/09/2026, conferido no código do NauticFlow Production
+`ede8fb0`):** o POST **não** devolve a mesma view — devolve a tentativa
+(`{ paymentId, status, paymentMethod, amountCents, currency, pix? }`,
+`MarketplacePaymentAttemptDTO`). Antes, o navegador lia `payment.status`
+(ausente → sempre "pending", inclusive num replay já `paid`) e
+`totalCents` (ausente → preço inválido até o 1º polling). Agora a rota
+POST do ToursFlow faz o POST e, em seguida, o GET, e devolve a view
+normalizada (`mergePaymentAttemptIntoView` em
+`src/lib/nauticflow-payments.ts`): status/valores sempre do GET; Pix da
+tentativa só como fallback com pagamento pending e hold válido pelo
+relógio do servidor.
+
+### Semântica de nova tentativa (contrato NauticFlow `ede8fb0`)
+
+- **Mesma `Idempotency-Key`** → replay: devolve a tentativa existente
+  (antes de checar hold) e reconcilia a cobrança no Asaas por
+  `externalReference` — nunca cobrança duplicada. É o que o botão
+  "Tentar gerar Pix novamente" faz depois de erro ambíguo/transitório.
+- **`Idempotency-Key` nova** → só cria outra tentativa se nenhuma estiver
+  `pending`/`paid` (índice único `payments_one_active_per_reservation`);
+  senão `PAYMENT_ALREADY_ACTIVE`. Depois de `failed` é "retry legítimo"
+  (comentário da migration 0052) — é o que "Gerar novo Pix" faz. Hold
+  vencido → `HOLD_EXPIRED`, sem cobrança.
 
 **Estados confirmados de `payment.status`:** `pending`, `paid`, `failed`,
 `refunded`, `partially_refunded`. `manual_review` **não é** um status
@@ -78,8 +105,9 @@ documento).
 | `src/lib/http-guards.ts` | server | Origin/Sec-Fetch-Site, Content-Type, limite real de corpo — extraído de `/api/bookings` (Fase 2) para ser reaproveitado aqui sem duplicar |
 | `src/app/api/bookings/[bookingId]/payment/route.ts` | server | `POST` (criar Pix) e `GET` (status/polling) — únicas rotas do ToursFlow para pagamento |
 | `src/lib/payment-client.ts` | client | `PaymentClient` (interface), `ToursFlowPaymentClient` (real — chama só as rotas acima), `NotImplementedPaymentClient` (mantido) |
-| `src/components/tours/PixPayment.tsx` | client (`'use client'`) | QR/copia-e-cola, countdown, polling, os 5 estados reais + `expired` (derivado) |
-| `src/components/tours/BookingVoucher.tsx` | client | Tela final (reserva confirmada) |
+| `src/components/tours/PixPayment.tsx` | client (`'use client'`) | QR/copia-e-cola, countdown, polling, os 5 estados reais + `reconciling`/`expired` (derivados; countdown local nunca decide settlement — ver changelog 2026-09-29) |
+| `src/components/tours/BookingVoucher.tsx` | client | Tela final (reserva confirmada) — comprovante ToursFlow + compartilhamento manual via WhatsApp (ver ADR-017 em DECISIONS.md) |
+| `src/lib/whatsapp-voucher.ts` | puro/testável | Monta a mensagem do comprovante e a URL `wa.me` — só campos públicos, nenhum campo de PII no tipo de entrada |
 | `src/test/fake-payment-client.ts` | teste | Fake em memória — nunca importado por código de produção |
 
 ## `client-ip.ts` generalizado
@@ -165,6 +193,141 @@ primeiro. Também `false` hoje, com o mesmo tipo de trava server-side em
 `GET` (polling) nunca precisa de `Idempotency-Key` — é leitura pura,
 nunca cria nada.
 
+Recuperação de falha na criação do Pix (`PixPayment`, 30/09/2026): o
+`bookingId` nunca se perde (estado do `BookingSelector`). Erro
+ambíguo/transitório (`NETWORK_ERROR`, `PAYMENT_SERVICE_UNAVAILABLE`,
+`INTERNAL_ERROR`, `PAYMENT_PROVIDER_ERROR`, `RATE_LIMITED`,
+`CLIENT_IP_UNAVAILABLE`, `INVALID_CLIENT_KEY`, `UNAUTHORIZED`) →
+"Tentar gerar Pix novamente" com a **mesma** key. `PAYMENT_ALREADY_ACTIVE`
+/ `HOLD_EXPIRED` / `BOOKING_NOT_PENDING` / `BOOKING_NOT_FOUND` → só
+"Verificar pagamento" (GET), que reaproveita um Pix ativo ou revela
+`paid`. Demais códigos → só a mensagem. `failed` confirmado pelo
+servidor → "Gerar novo Pix" com key **nova** (`BookingSelector` remonta
+o `PixPayment` com `key={paymentIdempotencyKey}`).
+
+## Recuperação depois de reload (ADR-018)
+
+Achado HIGH do Codex `review-murpf4bf-6614rm`. Desde 02/10/2026, com
+`PAYMENTS_UI_ENABLED`, o checkout sobrevive a um reload da aba (o caso do
+app do banco).
+
+- **O que fica guardado:** `sessionStorage` com `bookingId`,
+  `departureId` e `paymentIdempotencyKey`. Sem PII. Detalhes em
+  `src/lib/booking-recovery.ts`.
+- **Ao recarregar:** a UI faz só `GET /api/bookings/{id}/payment`, nunca
+  POST automático, e reconstrói:
+
+| Resposta do GET | O que a UI mostra |
+|---|---|
+| `paid` | voucher |
+| sem pagamento | confirmação |
+| `pending`, `failed` ou estorno | a tentativa existente, com `PixPayment` em `initialView` |
+
+- **Retry:** usa a key salva, então é replay da mesma tentativa. "Gerar
+  novo Pix" depois de `failed` usa key nova.
+- **Erro de rede:** a referência é mantida e aparece "Verificar
+  novamente".
+- **`BOOKING_NOT_FOUND`:** a referência é limpa.
+- **Depois de pago:** a referência continua, para mostrar o voucher num
+  novo reload. Sai em "Fazer outra reserva" ou ao fechar a aba.
+
+**Atualização (v2).** A recuperação não depende mais do catálogo de
+venda.
+
+- **Escopo:** é definido por `tourSlug`, e o storage guarda `departsAt`
+  para exibir a data. Com catálogo vazio ou saída esgotada, o voucher e o
+  Pix continuam recuperáveis.
+- **Reserva sem pagamento, hold vencido ou cancelada:** a tela mostra
+  "Esta reserva expirou." com "Fazer outra reserva".
+- **Com tentativa `pending`:** a reconciliação continua, mesmo com o
+  prazo local vencido.
+
+**Atualização (v3).** Agora há várias reservas por aba.
+
+- **Estrutura:** um registro com uma entrada por `bookingId`; o
+  `tourSlug` é só o índice de busca.
+- **Passeios diferentes:** reservar o passeio B não apaga a recuperação
+  do passeio A, e cada um é recuperado na própria página.
+- **Remoção:** "Fazer outra reserva" e `BOOKING_NOT_FOUND` removem só a
+  entrada atual.
+- **Mesmo passeio:** se já existe uma reserva recuperável dele, a tela
+  retoma essa reserva por GET em vez de criar outra.
+
+**Atualização (07/10/2026).**
+
+- **Recuperação independente do catálogo:** com o passeio despublicado
+  (404) ou o catálogo fora do ar (erro), os boundaries do segmento
+  montam a recuperação via `BookingRecoveryFallback`, só por GET. Sem
+  reserva salva, aparece o 404 ou o erro de sempre.
+- **Pix pendente sem QR:** aparece "Recuperar Pix", que faz o POST de
+  replay com a **mesma** key salva, só no clique. Nunca há POST
+  automático no reload.
+
+**Estados finais (07/10/2026).** "Gerar novo Pix" só aparece se a reserva
+ainda aceita pagamento (`isBookingPayable`: não `cancelada`/`confirmada`
+e hold no futuro).
+
+- **`failed` com reserva expirada ou cancelada, `refunded` e
+  `partially_refunded`:** mostram o estado e "Fazer outra reserva", que
+  remove só o `bookingId` atual.
+- **`HOLD_EXPIRED` / `BOOKING_NOT_PENDING` ao criar o Pix:** um GET
+  decide:
+
+| Resultado do GET | O que a UI mostra |
+|---|---|
+| `paid` | voucher |
+| pendente | só "Verificar pagamento" |
+| encerrada | saída ("Fazer outra reserva") |
+
+- **Pagamento pendente:** nunca ganha saída.
+
+## CPF obrigatório no checkout com Pix
+
+Contrato real (NauticFlow `ede8fb0`): `POST /bookings` aceita CPF
+opcional (11 dígitos se informado), mas a criação do Pix exige CPF/CNPJ
+válido do cliente, senão devolve `CUSTOMER_DOCUMENT_REQUIRED` (checagem
+dentro da RPC da migration 0059, antes de qualquer cobrança). Não existe
+endpoint para corrigir o CPF de uma reserva já criada.
+
+Regra (02/10/2026, achado [medium] do Codex `review-muroohvc-k067jh`):
+com `PAYMENTS_UI_ENABLED`, o CPF válido (checksum) é obrigatório **antes**
+de criar a reserva:
+
+- `CustomerForm` com `cpfRequired`: rótulo "obrigatório para pagar com
+  Pix", `aria-required`, sem avançar para a revisão.
+- `BookingSelector.handleConfirmBooking` confere de novo antes do POST.
+- `/api/bookings` recusa (400 `INVALID_REQUEST`) sem CPF válido quando
+  `PAYMENTS_UI_ENABLED` — cobre chamada direta/build antigo.
+- Com pagamentos OFF, o CPF continua opcional (comportamento anterior).
+- CPF enviado só em dígitos (`normalizeCpf`), igual ao validado.
+- Defesa residual: se `CUSTOMER_DOCUMENT_REQUIRED` ainda vier, o
+  `PixPayment` mostra erro explícito sem retry, sem nova reserva e sem
+  nova cobrança (a mensagem não promete corrigir o CPF da reserva).
+
+## Política de cancelamento no checkout
+
+Desde 02/10/2026 o `BookingReview` exibe, antes de "Confirmar reserva",
+a política aprovada `MARKETPLACE_CANCELLATION_POLICY`
+(`toursflow-standard`, versão `2026-10`; texto em
+`src/lib/marketplace-cancellation-policy.ts`):
+
+1. Cancelamentos com pelo menos 48 horas de antecedência: reembolso integral.
+2. Cancelamentos entre 24 e 48 horas antes do passeio: reembolso de 50%.
+3. Cancelamentos com menos de 24 horas de antecedência: sem reembolso.
+4. Não comparecimento (no-show): sem reembolso.
+5. Cancelamento pelo operador por condições climáticas, condições
+   marítimas, segurança ou impossibilidade operacional: o cliente escolhe
+   entre remarcação ou reembolso integral.
+6. Reembolsos aprovados são processados pelo mesmo meio de pagamento da
+   reserva, respeitando o prazo operacional desse meio.
+
+Sem checkbox de aceite (ADR-016). A reserva ainda **não** grava
+`id`/`version` da política — `CANCELLATION_POLICY_SNAPSHOT_PENDING`.
+
+`TOURSFLOW_AUTH=VALIDATED` em 02/10/2026 (sonda com departure
+inexistente: `404 DEPARTURE_NOT_FOUND`). E2E financeiro ainda não
+executado.
+
 ## Segurança
 
 - **`amount` nunca sai do ToursFlow.** Nem o `PaymentClient` do
@@ -173,7 +336,14 @@ nunca cria nada.
   (`totalCents`) sempre vem da resposta do NauticFlow.
 - **PII:** `PixPayment`/`BookingVoucher` continuam sem tocar
   `cpf`/`email`/`phone`/`customer` — o pagamento opera só sobre
-  `bookingId` (já criado com esses dados na Fase 3).
+  `bookingId` (já criado com esses dados na Fase 3). A mensagem de
+  compartilhamento do WhatsApp (`whatsapp-voucher.ts`) segue a mesma
+  regra: o tipo de entrada (`VoucherShareData`) não tem campo de
+  nome/CPF/e-mail/telefone do comprador, Idempotency-Key nem id técnico
+  de payment provider — não porque um filtro os remove, mas porque a
+  interface nunca os aceita. `tourName`/`boardingPointName`/
+  `boardingPointReference` chegam por prop explícita (nunca por URL,
+  nunca persistidos em localStorage/sessionStorage).
 - **Erros nunca vazam detalhe técnico:** todo `PaymentApiError`/
   `PaymentClientError` vira uma das 17 mensagens curadas em
   `payment-error-messages.ts` — nunca o texto bruto do NauticFlow/Asaas.
@@ -203,6 +373,15 @@ nunca cria nada.
 - Qualquer chamada real ao endpoint de pagamento (nenhuma foi feita).
 - `PAYMENTS_UI_ENABLED = true` em qualquer ambiente.
 - Cartão, split visível ao ToursFlow, webhook (o ToursFlow nunca recebe
-  webhook do Asaas — isso é responsabilidade do NauticFlow), voucher real
-  (formato/entrega ainda não definidos — `BookingVoucher` é só a
-  confirmação visual do lado ToursFlow).
+  webhook do Asaas — isso é responsabilidade do NauticFlow), voucher
+  operacional real do NauticFlow (formato/entrega ainda não definidos —
+  `BookingVoucher` é só o comprovante ToursFlow do lado turista, com
+  compartilhamento manual via WhatsApp; não é, nem substitui, o voucher
+  operacional do NauticFlow — ver ADR-017 em DECISIONS.md).
+- Envio automático de WhatsApp (WhatsApp Business API/Meta) — hoje o
+  compartilhamento é sempre uma ação explícita do turista
+  (`https://wa.me/?text=...`, sem número de destino). Envio automático
+  ao telefone do comprador quando o pagamento é confirmado é evolução
+  futura separada, não implementada — exigiria credenciais de
+  provedor/Meta, templates aprovados, consentimento/base legal, retry e
+  observabilidade (ver ADR-017).

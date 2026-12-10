@@ -25,10 +25,14 @@ export const BOOKING_ERROR_MESSAGES: Record<BookingErrorCode, string> = {
   INSUFFICIENT_CAPACITY: 'Essa saída não possui mais disponibilidade para a quantidade selecionada.', // 409
   RATE_LIMITED: 'Muitas tentativas em pouco tempo. Aguarde alguns instantes e tente novamente.', // 429
   IDEMPOTENCY_CONFLICT: 'Detectamos uma tentativa anterior com dados diferentes. Atualize a página e tente novamente.', // 409
+  // Mesma Idempotency-Key, política diferente (contrato NauticFlow §12): definitivo.
+  // A tentativa fica bloqueada — nada reenvia, consulta ou troca a key; o turista fala com o suporte.
+  MARKETPLACE_POLICY_CONFLICT:
+    'Já existe uma reserva ligada a esta tentativa. Fale com o suporte para verificar o status antes de tentar novamente.', // 409
   INTERNAL_ERROR: 'Não foi possível completar a reserva agora. Tente novamente em instantes.', // 500
   BOOKING_SERVICE_UNAVAILABLE: 'O serviço de reservas está indisponível no momento. Tente novamente em instantes.', // 503
   CLIENT_IP_UNAVAILABLE: 'Não foi possível iniciar a reserva agora. Tente novamente.', // 503
-  BOOKING_CHECKOUT_NOT_ENABLED: 'Reserva online ainda não está disponível. Fale com o operador para confirmar sua reserva.', // 422
+  BOOKING_CHECKOUT_NOT_ENABLED: 'Reserva online ainda não está disponível. Volte em breve.', // 422
 };
 
 const DEFAULT_MESSAGE = BOOKING_ERROR_MESSAGES.INTERNAL_ERROR;

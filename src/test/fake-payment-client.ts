@@ -25,7 +25,14 @@ export function createFakePaymentClient(overrides: Partial<NauticFlowBookingPaym
 
   const client: PaymentClient = {
     async createPixPayment() {
-      return current;
+      return {
+        paymentId: 'fake-payment-1',
+        status: current.payment?.status ?? 'pending',
+        paymentMethod: 'pix',
+        amountCents: current.totalCents,
+        currency: 'BRL',
+        ...(current.pix ? { pix: { ...current.pix, encodedImage: current.pix.encodedImage ?? 'fake-image' } } : {}),
+      };
     },
     async getBookingPaymentStatus() {
       return current;

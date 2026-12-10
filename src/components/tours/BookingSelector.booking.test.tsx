@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Departure } from '@/types';
 
@@ -41,6 +41,7 @@ const available: Departure = {
   departsAt: '2026-10-11T17:00:00+00:00',
   price: 150,
   priceType: 'per_person',
+  availableSpots: 10,
   soldOut: false,
 };
 
@@ -73,7 +74,7 @@ describe('BookingSelector — confirmação de reserva (BOOKING_CHECKOUT_ENABLED
 
   function goToReview() {
     render(<BookingSelector departures={[available]} />);
-    const departureButton = screen.getAllByRole('button').find((el) => el.getAttribute('aria-pressed') !== null)!;
+    const departureButton = within(screen.getByRole('list')).getAllByRole('button').find((el) => el.getAttribute('aria-pressed') !== null)!;
     fireEvent.click(departureButton);
     fireEvent.click(screen.getByRole('button', { name: /continuar reserva/i }));
     fireEvent.change(screen.getByLabelText(/nome completo/i), { target: { value: 'Turista Teste' } });
@@ -299,6 +300,41 @@ describe('BookingSelector — confirmação de reserva (BOOKING_CHECKOUT_ENABLED
     await confirmAndWaitFor(/sua vaga está garantida/i);
 
     expect(screen.queryByRole('button', { name: /pagar com pix/i })).toBeNull();
-    expect(screen.getByText(/pagamento será disponibilizado na próxima etapa/i)).toBeTruthy();
+    expect(screen.getByText(/pagamento online será disponibilizado em breve/i)).toBeTruthy();
+    expect(screen.queryByText(/fale com o operador/i)).toBeNull();
+  });
+
+  it('política de cancelamento do marketplace aparece na revisão ANTES de "Confirmar reserva", da fonte central, e o botão segue funcional', async () => {
+    const { MARKETPLACE_CANCELLATION_POLICY } = await import('@/lib/marketplace-cancellation-policy');
+    const fetchSpy = mockFetchResponse({ ok: true, status: 201, body: { data: successData } });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    goToReview();
+
+    const policy = screen.getByTestId('booking-review-cancellation-policy');
+    expect(within(policy).getByRole('heading').textContent).toBe(MARKETPLACE_CANCELLATION_POLICY.title);
+    expect(policy.textContent).toContain(MARKETPLACE_CANCELLATION_POLICY.summary);
+    expect(policy.getAttribute('data-policy-id')).toBe(MARKETPLACE_CANCELLATION_POLICY.id);
+    expect(policy.getAttribute('data-policy-version')).toBe('2026-10');
+
+    // Condições concretas visíveis (não só o resumo), cada uma vinda da fonte central, sem texto extra.
+    const terms = within(policy).getAllByRole('listitem').map((li) => li.textContent);
+    expect(terms).toEqual([...MARKETPLACE_CANCELLATION_POLICY.terms]);
+    expect(policy.textContent).toBe(
+      MARKETPLACE_CANCELLATION_POLICY.title + MARKETPLACE_CANCELLATION_POLICY.summary + MARKETPLACE_CANCELLATION_POLICY.terms.join(''),
+    );
+    const text = policy.textContent ?? '';
+    expect(text).toMatch(/pelo menos 48 horas de antecedência: reembolso integral/);
+    expect(text).toMatch(/entre 24 e 48 horas antes do passeio: reembolso de 50%/);
+    expect(text).toMatch(/menos de 24 horas de antecedência: sem reembolso/);
+    expect(text).toMatch(/no-show\): sem reembolso/);
+    expect(text).toMatch(/condições climáticas, condições marítimas, segurança ou impossibilidade operacional.*remarcação ou reembolso integral/);
+
+    const confirm = screen.getByRole('button', { name: /confirmar reserva/i });
+    expect(policy.compareDocumentPosition(confirm) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    await confirmAndWaitFor(/sua vaga está garantida/i);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 });
+
