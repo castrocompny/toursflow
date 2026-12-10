@@ -15,6 +15,19 @@
  *            X-ToursFlow-Client-Key: <hmac>
  *   Somente leitura, sem Idempotency-Key.
  *
+ * ATENÇÃO (conferido no código do NauticFlow Production `ede8fb0`,
+ * 30/09/2026): os dois NÃO devolvem o mesmo formato. O POST devolve a
+ * TENTATIVA (`NauticFlowPaymentAttempt`, status/pix no topo); só o GET
+ * devolve a "view" da reserva (`NauticFlowBookingPaymentView`). A rota do
+ * ToursFlow (`/api/bookings/[bookingId]/payment` POST) junta os dois e
+ * devolve sempre a view ao navegador — ver `mergePaymentAttemptIntoView`.
+ *
+ * Replay do POST com a MESMA Idempotency-Key devolve a tentativa já
+ * existente (antes de qualquer checagem de hold) e reconcilia a cobrança
+ * no Asaas por `externalReference` — nunca cria cobrança duplicada. Uma
+ * Idempotency-Key NOVA só cria outra tentativa se nenhuma estiver
+ * `pending`/`paid` (índice único `payments_one_active_per_reservation`),
+ * senão `PAYMENT_ALREADY_ACTIVE`; depois de `failed` é "retry legítimo".
  * O POST retorna a cobrança; o GET retorna a visão da reserva.
  */
 
@@ -37,6 +50,18 @@ export interface NauticFlowPaymentInfo {
   method: PaymentMethod;
 }
 
+/** Resposta real do `POST .../payment` do NauticFlow (`MarketplacePaymentAttemptDTO`). */
+export interface NauticFlowPaymentAttempt {
+  paymentId: string;
+  status: PaymentStatus;
+  paymentMethod: PaymentMethod;
+  amountCents: number;
+  currency: 'BRL';
+  /** Só quando a cobrança Pix foi criada/reconciliada e ainda está pending. */
+  pix?: NauticFlowPixData;
+}
+
+/** "View" devolvida por `GET .../bookings/{id}` — e pela rota POST do ToursFlow, já normalizada. */
 /** Resultado do POST .../payment, na criação ou no replay. */
 export interface NauticFlowPaymentCreation {
   paymentId: string;
@@ -63,8 +88,10 @@ export interface NauticFlowBookingPaymentView {
 
 /**
  * Estado usado só pela UI — nunca finge ser um `PaymentStatus` devolvido
- * pelo NauticFlow. `'expired'` é calculado no cliente comparando
- * `holdExpiresAt`/`pix.expirationDate` com `Date.now()`; `'not_started'`
+ * pelo NauticFlow. `'expired'` é derivado no cliente: o countdown local
+ * (`holdExpiresAt`/`pix.expirationDate` vs `Date.now()`) zerou E a
+ * reconciliação + consulta final do servidor ainda devolveram `pending`
+ * (ver `PixPayment`) — nunca uma falha definitiva; `'not_started'`
  * é antes de qualquer `POST .../payment` ter sido feito.
  */
 export type ClientPaymentPhase = PaymentStatus | 'expired' | 'not_started';

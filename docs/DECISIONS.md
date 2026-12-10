@@ -713,3 +713,445 @@ independente disso, porque não depende do Realtime en nada. Falta de
 normal, sem auto-refresh de aba aberta", nunca pra "mostra dado errado".
 
 ---
+
+## ADR-015 — Destinos são data-driven; nenhuma cidade nova exige alteração de código
+
+**Contexto:** hoje o catálogo real do NauticFlow tem poucos destinos (na
+prática, só Búzios em produção). O plano comercial é expandir para
+Arraial do Cabo, Cabo Frio, Angra dos Reis, Recife e outras cidades à
+medida que operadores forem cadastrados no NauticFlow. Antes de qualquer
+expansão de cidade, era preciso confirmar (e onde necessário, corrigir)
+que o frontend público não tem nenhuma lista fixa de destinos escondida
+em componentes — porque isso obrigaria a um deploy manual por cidade
+nova, o oposto do que o negócio precisa.
+
+**Decisão:** Destinos do ToursFlow são data-driven. A entrada de uma
+nova cidade no catálogo não deve exigir alteração funcional no
+frontend. Fluxo desejado: novo destino entra no NauticFlow → `listDestinations()`
+devolve → home/`/destinos`/`/destinos/[slug]`/busca/footer/sitemap
+mostram → passeios aparecem. Nenhuma etapa lê uma lista de cidades
+escrita em código.
+
+**O que a auditoria confirmou já estar correto (nenhum código mudou):**
+- `listDestinations()` (`src/data/repository.ts`) já é a única fonte de
+  destinos para home, `/destinos`, `/destinos/[slug]`, `SearchBar` e
+  `sitemap.ts` — não existe uma segunda lista manual em nenhum desses
+  pontos.
+- O mecanismo de vitrine (`src/data/vitrine/destinations.ts`,
+  `destinationsVitrine` + `genericDestinationVitrine`, usado dentro de
+  `mapDestinationDTO` em `nauticflow-source.ts`) já garante que um slug
+  sem copy editorial específica (ex.: `recife`, ainda não escrito) cai
+  num fallback genérico e honesto — tagline/descrição citam o nome real
+  da cidade, sem inventar fato específico do lugar, com uma imagem de
+  fallback (`/img/mock/destinations/generic.svg`) que já existe em
+  disco. Nenhum destino novo quebra a UI por falta de metadado
+  editorial. Coberto por `src/data/vitrine/destinations.test.ts`
+  (novo).
+- `/destinos/[slug]` já usa `generateStaticParams`/`generateMetadata`
+  dinâmicos a partir de `listDestinations()`, com `EmptyState` genérico
+  em vez de conteúdo hardcoded por cidade.
+- `/passeios/[destino]/[slug]` já gera metadata dinamicamente, sem regra
+  por cidade.
+- `sitemap.ts` já é inteiramente dinâmico (`listDestinations()` +
+  `listTourPaths()`), sem lista fixa.
+
+**O que foi corrigido nesta rodada:**
+- **Copy institucional regional removida:** o eyebrow da home dizia
+  "Região dos Lagos e Costa Verde" — posicionamento que deixa de ser
+  verdade assim que o catálogo tiver destinos fora dessa região. Trocado
+  por "Descubra destinos e experiências" (`src/app/page.tsx`).
+- **Bug de filtro de categoria no footer:** os links "Passeios
+  privativos"/"Passeios compartilhados" usavam `routes.category('privativo')`/
+  `routes.category('compartilhado')` — valores do MOCK, não da integração
+  real (`categoriesVitrine` usa `passeio_privativo`/`passeio_compartilhado`).
+  Em produção (fonte real), esses links gerariam um filtro inválido/vazio.
+  Corrigido em `src/components/layout/Footer.tsx`.
+- **Footer preparado para muitos destinos:** a coluna "Destinos" agora usa
+  `FOOTER_DESTINATION_LIMIT = 6` (só um teto visual — a lista continua
+  vindo inteira via prop `destinations`, sem cidade fixa) e sempre mostra
+  um link "Ver todos os destinos →" para `routes.destinations()`,
+  independente de quantos destinos existirem (1, 6 ou 50).
+- **Home preparada para muitos destinos:** a seção "Para onde você vai"
+  agora usa `HOME_DESTINATION_LIMIT = 10` pelo mesmo motivo (2 linhas
+  cheias em `lg:grid-cols-5`), mantendo o link "Ver todos os destinos"
+  para a página completa.
+- Descrição da marca no footer trocada de "Passeios náuticos de
+  operadores locais, reunidos em um só lugar." para "Passeios e
+  experiências em diferentes destinos, reunidos em um só lugar." — menos
+  amarrada a uma leitura regional, sem reabrir comunicação com operador.
+- Adicionado link "Como funciona" (`routes.howItWorks()`) na coluna
+  Explorar do footer.
+
+**Fora de escopo, deliberadamente não tocado:** categorias da home
+(decisão já fechada numa rodada anterior), qualquer comunicação
+direta com operador (não reaberta), NauticFlow/backend/API/banco,
+`BOOKING_CHECKOUT_ENABLED`/`PAYMENTS_UI_ENABLED` (continuam `false`).
+
+**Performance:** zero requisições novas — todas as mudanças são
+fatiamento (`slice`) e formatação de dados que a página/layout já
+recebiam via `listDestinations()`; nenhum fetch por cidade, por card ou
+no footer.
+
+---
+
+## ADR-016 — Política de cancelamento exibida ao turista é do marketplace, não do operador
+
+**Contexto:** a página do passeio renderizava `tour.cancellationPolicy`
+diretamente — um texto livre que vem do NauticFlow e varia por operador
+(mock/dados reais mostram redações e prazos diferentes passeio a
+passeio: "grátis até 24h", "até 48h", "até 12h", etc.). Decisão de
+produto: o turista que reserva pelo ToursFlow não deve ver uma política
+de cancelamento/reembolso escrita livremente por cada operador — o
+marketplace terá sua própria política, padronizada, igual para qualquer
+passeio/operador/destino.
+
+**Decisão:** `tour.cancellationPolicy` deixou de ser a fonte da política
+pública exibida no marketplace. Criado
+`src/lib/marketplace-cancellation-policy.ts`, com um único objeto
+`MARKETPLACE_CANCELLATION_POLICY` (`id`, `version`, `title`, `summary`)
+como fonte central, testável e versionada — testado em
+`marketplace-cancellation-policy.test.ts`. `src/app/passeios/[destino]/[slug]/page.tsx`
+passou a renderizar `MARKETPLACE_CANCELLATION_POLICY.title`/`.summary`
+na seção "Cancelamento e reembolso", em vez de `tour.cancellationPolicy`.
+
+**O que NÃO foi feito (fora de escopo/sem autorização ainda):**
+- Nenhum número financeiro/prazo foi inventado (ex.: "grátis até 24h",
+  "50% após X horas", "sem reembolso em Y horas") — sem aprovação de
+  produto para isso. `summary` é só a copy transitória e factual pedida:
+  informa que a política é do marketplace e será apresentada antes da
+  confirmação, sem prometer reembolso, gratuidade ou prazo, e sem
+  instruir a falar com o operador.
+- `tour.cancellationPolicy` continua existindo no tipo `Tour` e sendo
+  mapeado de `dto.cancellationPolicy` em `nauticflow-source.ts` — o
+  NauticFlow ainda envia o campo e ele pode ter uso fora da vitrine
+  pública do marketplace no futuro; só a exibição pública nesta página
+  parou de usá-lo. Nenhum contrato/tipo/mapper foi alterado.
+- NauticFlow, banco, migrations: intocados. Booking/pagamento continuam
+  desligados (`BOOKING_CHECKOUT_ENABLED`/`PAYMENTS_UI_ENABLED` = `false`).
+
+**Próximo passo (fora desta tarefa):** quando o negócio decidir a regra
+financeira real (prazo de cancelamento grátis, percentual de multa,
+prazo de estorno etc.), ela vira uma nova versão do mesmo objeto
+(`id` estável, `version` nova) — não uma reescrita ad-hoc espalhada pela
+UI.
+
+**Requisitos da política oficial (a decidir antes do rollout real de
+booking — nenhum destes é definido agora, só registrado como pendência
+de escopo):** a versão oficial de `MARKETPLACE_CANCELLATION_POLICY`
+precisa cobrir, no mínimo:
+- cancelamento solicitado pelo turista;
+- no-show (turista não comparece);
+- condições climáticas/marítimas que impeçam a saída;
+- segurança (cancelamento por risco operacional/segurança);
+- cancelamento operacional (iniciado pelo operador/ToursFlow, fora de
+  clima/segurança — ex.: embarcação com problema, saída sem número
+  mínimo de participantes);
+- reagendamento (quando é oferecido como alternativa ao
+  cancelamento/reembolso);
+- elegibilidade de reembolso (quais cancelamentos geram direito a
+  reembolso e quais não);
+- prazo/processamento de estorno (em quanto tempo, por qual meio).
+
+Nenhum destes pontos ganha hora, percentual, multa, valor ou promessa de
+reembolso nesta tarefa — só o registro de que a política oficial
+precisa endereçar cada um antes de booking/pagamento reais saírem do ar
+(`BOOKING_CHECKOUT_ENABLED`/`PAYMENTS_UI_ENABLED`).
+
+**Snapshot da política na reserva (requisito arquitetural para quando
+booking for habilitado — não implementado agora, banco/API/NauticFlow
+não foram tocados):** toda reserva real do marketplace deve guardar ou
+referenciar o `id` e a `version` de `MARKETPLACE_CANCELLATION_POLICY`
+vigentes no momento da confirmação (o mesmo par que já existe na
+constante hoje). Motivo: a política pode mudar de versão no futuro (novo
+`summary`, novas regras financeiras) — sem esse snapshot, uma mudança
+futura alteraria retroativamente as condições que o turista aceitou ao
+confirmar uma reserva antiga. Isso é responsabilidade do modelo de
+reserva (hoje só existe como payload em memória em `BookingSelector`,
+nunca persistido — ver `buildBookingPayload`/`submitBooking` em
+`src/lib/booking-submission.ts`) quando a reserva passar a ser real; não
+é um campo que existe hoje em `BookingPayload`/`POST /api/bookings`.
+
+**`BookingReview` — onde a política entra no fluxo (documentado, não
+implementado; `BOOKING_CHECKOUT_ENABLED` continua `false`, então
+`BookingReview` não recebe `onConfirm` e nenhum botão de confirmação
+funcional é alcançável pela UI real, mesma trava de sempre):** quando
+booking for habilitado, `BookingReview` é o ponto certo para apresentar
+a política aplicável ao turista de forma clara, antes do clique em
+"Confirmar reserva" — usando `MARKETPLACE_CANCELLATION_POLICY` (ou, já
+existindo o snapshot acima, a versão registrada na própria reserva).
+Nenhum checkbox de aceite jurídico ou termo extra é criado agora — isso
+depende de uma decisão de produto própria, fora desta tarefa.
+
+**Atualização (02/10/2026) — política aprovada.** O usuário aprovou a
+política comercial inicial; `MARKETPLACE_CANCELLATION_POLICY` passou à
+versão `2026-10` (mesmo id `toursflow-standard`), com `summary` real e
+`terms` concretos (48h+ integral; 24–48h 50%; <24h e no-show sem
+reembolso; cancelamento pelo operador por clima/mar/segurança/operação →
+remarcação ou reembolso integral; reembolso pelo mesmo meio de
+pagamento). Exibida no `BookingReview` antes de "Confirmar reserva" e na
+página do passeio. Checkbox de aceite continua fora (decisão de produto).
+Snapshot `id`/`version` na reserva continua pendente
+(`CANCELLATION_POLICY_SNAPSHOT_PENDING`) — requisito antes do go-live
+público definitivo.
+
+---
+
+## ADR-017 — Voucher/comprovante ToursFlow com compartilhamento manual via WhatsApp
+
+**Contexto:** `BookingVoucher` (tela final do fluxo, só alcançável depois
+de `PixPayment` reportar `status: 'paid'`) mostrava só código, data,
+horário e valor pago, com um aviso de que "voucher e detalhes finais
+serão enviados pelo operador" — texto que reintroduzia dependência de
+contato com o operador (contrariando a decisão já tomada de manter o
+site 100% autossuficiente do lado turista) e não dava ao turista nenhuma
+forma prática de guardar/compartilhar o comprovante.
+
+**Decisão:** `BookingVoucher` passou a mostrar um comprovante mais
+completo — nome do passeio, código, data, horário, quantidade de
+pessoas, valor pago e embarque (nome + referência, quando disponíveis)
+— e ganhou um botão "Compartilhar no WhatsApp" que abre
+`https://wa.me/?text=<mensagem>` com a mensagem já pronta. Sem número de
+destino: o turista escolhe para quem enviar (ele mesmo, um
+acompanhante, quem for) — nunca um envio automático para o telefone do
+comprador nem para o operador. Um botão secundário "Copiar dados da
+reserva" (Clipboard API, com feedback "Copiado" e tratamento de falha)
+serve como fallback quando o compartilhamento direto não é o que o
+turista quer.
+
+**Isto NÃO é o voucher operacional do NauticFlow** (mesma ressalva já
+existente em `src/types/payment.ts` e no código de `BookingVoucher.tsx`)
+— nenhum QR code de embarque, nenhuma validação de ingresso foi
+inventada. Se/quando o NauticFlow definir um contrato de voucher
+operacional próprio (Fase 10 de
+[PLANO-INTEGRACAO-NAUTICFLOW.md](PLANO-INTEGRACAO-NAUTICFLOW.md)), essa
+tela deverá incorporá-lo — não o substitui nem antecipa seu formato.
+
+**Fonte de dados, sem PII:** `whatsapp-voucher.ts` (`buildVoucherShareMessage`/
+`buildWhatsAppShareUrl`) recebe só campos públicos da reserva
+(`tourName?`, `bookingId`, `date`/`time` já formatados, `quantity`,
+`pricePaidLabel`, `boardingPointName?`, `boardingPointReference?`) — a
+interface não tem (e nunca deve ganhar) campo de nome/CPF/e-mail/telefone
+do comprador, Idempotency-Key, id de payment provider ou qualquer outro
+dado técnico do NauticFlow. `tourName`/`boardingPointName`/
+`boardingPointReference` chegam a `BookingVoucher` via novas props
+opcionais de `BookingSelector`, passadas explicitamente por
+`src/app/passeios/[destino]/[slug]/page.tsx` a partir de `tour.name`/
+`tour.boardingPoint.*` — nunca via URL (evita PII em query string/
+histórico) e nunca persistidas em localStorage/sessionStorage (mesma
+regra que já valia para nome/CPF/e-mail/telefone no restante do fluxo).
+Campo ausente (ex.: passeio sem `boardingPoint.reference` cadastrado)
+simplesmente some da mensagem — nunca um placeholder inventado.
+
+**Só alcançável pós-`paid` — invariante do fluxo existente, não
+reimplementada aqui:** `BookingVoucher` nunca recebe (e não precisa
+receber) um campo de status próprio — quem o monta é sempre
+`BookingSelector`, que só guarda `paymentResult` (e portanto só chega a
+`step === 'voucher'`) dentro do `onPaid` de `PixPayment`, chamado
+exclusivamente quando o polling encontra `status === 'paid'` (nunca
+`pending`/`failed`/`expired`/`refunded`/`partially_refunded` — esses
+status têm suas próprias telas em `PixPayment`, que nunca chamam
+`onPaid`). Ver `BookingSelector.payment.test.tsx` ("cadeia completa") —
+já prova esse caminho ponta a ponta; nenhuma checagem nova foi
+adicionada dentro de `BookingVoucher` porque o componente confia
+corretamente no contrato de quem o monta (documentado no JSDoc do
+componente, não uma nova validação redundante).
+
+**Fora de escopo nesta tarefa (`BOOKING_CHECKOUT_ENABLED`/
+`PAYMENTS_UI_ENABLED` continuam `false`; NauticFlow/banco/migrations/
+Asaas/webhook intocados):** nenhum envio automático de WhatsApp. Evolução
+futura possível, não implementada:
+
+```
+payment paid (server-side, webhook/evento real)
+  → WhatsApp Business API (Meta)
+  → template de mensagem pré-aprovado
+  → envio ao telefone do comprador
+```
+
+Isso exigiria, no mínimo: conta/credenciais de provedor (Meta ou BSP),
+templates aprovados, consentimento/base legal explícita do comprador
+para receber mensagem automática, política de retry para falha de
+envio, e observabilidade (taxa de entrega/falha). Nenhum secret foi
+criado ou exposto nesta tarefa — quando essa integração for decidida,
+as credenciais entram como variável de ambiente nova, documentada aqui,
+nunca hardcoded.
+
+---
+
+## ADR-018 — Recuperação do checkout depois de reload via `sessionStorage` (só referências opacas)
+
+**Contexto:** achado HIGH do Codex (`review-murpf4bf-6614rm`, 02/10/2026).
+O `BookingSelector` guardava `bookingResult`, a key do pagamento e o
+resultado só em estado React. No Pix, o turista vai ao app do banco e o
+navegador pode recarregar a aba. A reserva e a tentativa se perdiam, e
+ele podia reservar e pagar de novo.
+
+**Decisão:** com `PAYMENTS_UI_ENABLED`, `src/lib/booking-recovery.ts`
+grava em `sessionStorage` (`toursflow:booking-recovery`, `version: 1`)
+**só** os campos abaixo:
+
+- `bookingId`;
+- `departureId`;
+- `paymentIdempotencyKey`, ou `null` antes de "Pagar com Pix".
+
+Nenhuma PII entra no storage: nada de nome, e-mail, telefone, CPF, QR ou
+valor.
+
+**Quando grava:**
+
+- logo depois do sucesso de `POST /api/bookings`;
+- na entrada do passo de Pix (a key vai **antes** do POST de pagamento);
+- em "Gerar novo Pix" (key nova).
+
+**Na montagem:** se a referência é de uma saída desta página, a UI faz
+**só** `GET /api/bookings/{id}/payment`, nunca POST automático, e
+reconstrói:
+
+| Resposta do GET | O que a UI mostra |
+|---|---|
+| `paid` | voucher |
+| sem pagamento | confirmação (o clique em "Pagar com Pix" é que cria o pagamento) |
+| tentativa existente | `PixPayment` com `initialView`, sem POST de criação; a key salva mantém o retry como replay |
+
+**Limpeza:**
+
+- `BOOKING_NOT_FOUND`: apaga a referência.
+- Conteúdo inválido ou corrompido: apaga só essa chave.
+- "Fazer outra reserva" (no voucher): apaga a referência.
+- Fechar a aba: o `sessionStorage` some sozinho.
+- Erro de rede **não** apaga a referência: aparece "Verificar novamente",
+  que faz outro GET.
+- Depois de `paid`, a referência **não** é apagada: um reload ainda
+  mostra o voucher.
+
+**Por que `sessionStorage`:**
+
+- Sobrevive a reload e a descarte e restauração da aba (o caso do app do
+  banco).
+- Não fica para sempre no aparelho e não vaza para outras abas.
+- O prazo é a vida da aba, então não precisei inventar um TTL.
+- `localStorage` foi evitado de propósito.
+
+**Segurança:** a referência é um UUID gerado pelo NauticFlow.
+
+- O GET continua passando pelos mesmos controles da rota: flag, Origin,
+  HMAC do IP, Bearer server-side e rate limit.
+- Nenhum controle foi relaxado, e nenhum secret vai ao navegador.
+- Observação pré-existente, não introduzida aqui: quem tem o `bookingId`
+  consegue consultar o status e o Pix pendente daquela reserva. O
+  identificador funciona como referência de capacidade; não há conta de
+  usuário. A view não traz PII.
+
+**Limites conhecidos:**
+
+- Recuperação só na mesma aba.
+- Saída que sumiu da página: a referência fica guardada, mas não é
+  usada.
+- Não existe página dedicada de "minha reserva".
+
+**Atualização (02/10/2026, Codex `review-murq0mbc-75mrlm`).**
+
+- **[high] Recuperação desacoplada do catálogo de VENDA.** Antes, a
+  recuperação só rodava se a saída salva ainda estivesse em `departures`
+  (lista de saídas futuras à venda). Com o catálogo vazio, a página
+  retornava antes; com a saída esgotada ou passada, o voucher de uma
+  compra paga ficava inacessível.
+  - Schema `version: 2`: `departureId` sai e entram `tourSlug` (passeio,
+    identificador estável vindo da página) e `departsAt` (horário
+    público, não é PII; é o único dado da saída que confirmação e voucher
+    exibem, e o GET não o devolve).
+  - A recuperação roda quando `tourSlug` bate, independentemente de
+    `departures`. Confirmação, Pix e voucher recebem só `{ departsAt }`.
+  - A v1 é tratada como inválida: só existiu no Preview.
+- **[medium] Reserva vencida sem pagamento.** Se o GET devolve
+  `payment: null` e o hold venceu (`holdExpiresAt` do servidor
+  comparado com o relógio local) ou `bookingStatus: 'cancelada'`, a tela
+  mostra "Esta reserva expirou." com "Fazer outra reserva", que limpa só
+  a referência e volta à seleção.
+  - O relógio local só decide isso quando **não existe tentativa de
+    pagamento**, ou seja, sem dinheiro em jogo.
+  - Com tentativa `pending`, a reconciliação do `PixPayment` continua,
+    mesmo com o prazo local vencido.
+  - A confirmação ao vivo que expira na tela ganhou o mesmo botão.
+- Contrato do GET sem mudança, e nenhum controle server-side alterado.
+
+**Atualização v3 (Codex review `--base main` após `54d7339`, 02/10/2026): várias reservas por aba.**
+
+- **Antes:** a v2 tinha uma única entrada. Reservar o passeio B
+  sobrescrevia o Pix pendente do passeio A; ao voltar para A, a
+  recuperação não existia mais e havia risco de compra duplicada.
+- **Agora:** registro `{ version: 3, bookings: { [bookingId]: entrada } }`.
+  - Gravar, atualizar e remover sempre atingem uma única entrada;
+    `tourSlug` é só o índice de busca da página.
+  - "Fazer outra reserva" e `BOOKING_NOT_FOUND` removem só aquele
+    `bookingId`.
+  - A v2 é migrada para v3; v1 e versões desconhecidas são descartadas;
+    entradas individuais inválidas saem, e as válidas ficam.
+- **Mesmo passeio:** com uma reserva recuperável daquele passeio já na
+  aba, "Confirmar reserva" não cria outra e retoma a existente por GET.
+  Se houver mais de uma (aba duplicada), vale sempre a mais recente.
+- **Sem mudança:** os campos guardados continuam os mesmos 4, sem PII.
+
+**Atualização (Codex `review-muyritqs-6vp4et`, 07/10/2026).**
+
+- **[high] Recuperar a compra não depende mais da página do passeio
+  carregar.**
+  - O problema: o `BookingSelector` só montava se `getTour` e
+    `listDepartures` funcionassem. Com o passeio despublicado (404) ou o
+    catálogo fora do ar (erro), a recuperação nem rodava.
+  - Novos `not-found.tsx` e `error.tsx` no segmento
+    `passeios/[destino]/[slug]` envolvem o 404 e o erro de sempre em
+    `BookingRecoveryFallback`. Se a aba tem uma reserva desse `slug`, ele
+    monta o fluxo de recuperação sem catálogo (`departures=[]`, só GET);
+    senão, mostra o 404 ou o erro público.
+  - "Fazer outra reserva" e `BOOKING_NOT_FOUND` voltam ao 404 ou erro
+    (`onRecoveryDismissed`), nunca a uma seleção vazia.
+  - Os relacionados deixam de derrubar a página: em falha, a seção some.
+  - Não houve rota nem endpoint novo; o GET é o mesmo, com os mesmos
+    controles.
+  - Observação pré-existente: por causa do streaming do `loading.tsx`, o
+    404 de passeio inexistente já respondia HTTP 200 com a tela de 404
+    (medido antes e depois desta mudança). Não foi alterado aqui.
+- **[medium] Pix pendente sem QR depois de reload.**
+  - A tela continua consultando por GET e passa a oferecer "Recuperar
+    Pix". O clique faz o POST de replay com a **mesma** key salva, que o
+    NauticFlow trata como replay da tentativa e reconcilia por
+    `externalReference`; não há cobrança nova.
+  - Nunca há POST automático.
+  - Sem a key original salva, o botão não aparece (só "Verificar
+    pagamento").
+  - Timeout no replay leva ao retry com a mesma key; `paid` vence.
+
+**Atualização (Codex `review-muyso6rm-x7pxqg`, 07/10/2026): saída de pagamentos em estado final.**
+
+- **Contrato confirmado** (NauticFlow, RPC da migration 0059):
+  - status da reserva: `pendente`, `confirmada` ou `cancelada`;
+  - novo pagamento exige `pendente` (senão `BOOKING_NOT_PENDING`) e hold
+    no futuro (senão `HOLD_EXPIRED`);
+  - outra tentativa `pending` ou `paid` gera `PAYMENT_ALREADY_ACTIVE`;
+  - uma key nova depois de `failed` é permitida.
+- **`isBookingPayable`** (`src/lib/booking-payability.ts`): reserva não
+  `cancelada`/`confirmada` e hold no futuro. Só decide se a UI **oferece**
+  "Gerar novo Pix"; o servidor continua sendo a autoridade.
+- **`failed` + reserva pagável:** "Gerar novo Pix" com key nova, como
+  antes.
+- **`failed` + hold vencido ou cancelada:** a tela explica o estado e
+  mostra "Fazer outra reserva".
+- **`refunded` / `partially_refunded`:** o estado continua visível, sem
+  Pix, com "Fazer outra reserva".
+- **`HOLD_EXPIRED` / `BOOKING_NOT_PENDING` ao criar o Pix:** a UI faz um
+  GET (leitura) antes de decidir:
+
+| Resultado do GET | O que a UI mostra |
+|---|---|
+| `paid` | voucher |
+| tentativa ainda pendente | reconciliação (só "Verificar pagamento") |
+| sem pagamento | fase `closed` ("O prazo desta reserva expirou") + "Fazer outra reserva" |
+| `failed` | sem retry |
+
+  Depois dessa recusa, "Gerar novo Pix" não volta mais nesta tela, mesmo
+  que o relógio local ache o hold válido.
+- **"Fazer outra reserva"** remove só o `bookingId` atual e nunca aparece
+  com pagamento pendente ou ambíguo. No fallback (passeio indisponível),
+  volta ao 404 ou erro.
+

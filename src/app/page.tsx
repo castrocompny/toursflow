@@ -6,9 +6,16 @@ import { TourGrid } from '@/components/tours/TourGrid';
 import { DestinationCard } from '@/components/destinations/DestinationCard';
 import { CategoryCard } from '@/components/categories/CategoryCard';
 import { Section } from '@/components/ui/Section';
+import { filterHomeCategories } from '@/lib/home-categories';
+import { HOW_IT_WORKS_STEPS } from '@/lib/how-it-works-steps';
 import { routes } from '@/lib/routes';
 import { pageMetadata } from '@/lib/seo';
 import { site } from '@/lib/site';
+
+// Cap visual só para a grade da home — a lista completa de destinos continua
+// disponível em `/destinos` ("Ver todos os destinos"). 10 alinha com 2 linhas
+// cheias em `lg:grid-cols-5`.
+const HOME_DESTINATION_LIMIT = 10;
 
 export const metadata = pageMetadata({
   title: `${site.name} — ${site.tagline}`,
@@ -26,6 +33,11 @@ export default async function HomePage() {
     // listagem paginada usada como proxy (ver docs/AUDITORIA-PRE-INTEGRACAO.md).
     listTours({ limit: 100 }),
   ]);
+
+  // Só a apresentação na home é filtrada — `listCategories()`/`categoriesVitrine`
+  // continuam conhecendo TODAS as categorias reais (`/passeios` ainda filtra por
+  // qualquer uma delas, inclusive as escondidas aqui).
+  const homeCategories = filterHomeCategories(categories);
 
   const countByDestination = new Map<string, number>();
   allTours.tours.forEach((tour) => {
@@ -55,7 +67,7 @@ export default async function HomePage() {
         </svg>
 
         <div className="shell relative pb-32 pt-16 sm:pb-40 sm:pt-24">
-          <p className="eyebrow text-sea-light">Região dos Lagos e Costa Verde</p>
+          <p className="eyebrow text-sea-light">Descubra destinos e experiências</p>
           <h1 className="mt-4 max-w-3xl font-display text-4xl font-extrabold leading-[1.05] sm:text-6xl">
             Encontre seu próximo passeio
           </h1>
@@ -70,7 +82,7 @@ export default async function HomePage() {
           <ul className="mt-8 flex flex-wrap gap-x-7 gap-y-3 text-sm text-white/70">
             <li className="inline-flex items-center gap-2">
               <ShieldCheck size={16} className="text-sea-light" aria-hidden />
-              Operadores locais verificados
+              Operadores locais
             </li>
             <li className="inline-flex items-center gap-2">
               <Ship size={16} className="text-sea-light" aria-hidden />
@@ -92,7 +104,7 @@ export default async function HomePage() {
           action={{ label: 'Ver todos os destinos', href: routes.destinations() }}
         >
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
-            {destinations.map((destination) => (
+            {destinations.slice(0, HOME_DESTINATION_LIMIT).map((destination) => (
               <DestinationCard
                 key={destination.slug}
                 destination={destination}
@@ -105,9 +117,9 @@ export default async function HomePage() {
 
       {featured.length > 0 ? (
         <Section
-          eyebrow="Mais procurados"
+          eyebrow="Passeios"
           title="Passeios em destaque"
-          description="Seleção do que mais sai nesta temporada, de operadores que já rodam com agenda cheia."
+          description="Alguns dos passeios disponíveis na plataforma."
           action={{ label: 'Ver todos os passeios', href: routes.tours() }}
           className="bg-sand"
         >
@@ -120,59 +132,40 @@ export default async function HomePage() {
         title="Que tipo de passeio você quer"
         description="Do compartilhado econômico ao privativo com roteiro livre."
       >
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
-          {categories.map((category) => (
+        {/* Só 2 colunas até o desktop, nunca 3 — com 4 categorias em destaque, 3
+            colunas deixaria a quarta sozinha numa segunda linha. */}
+        <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+          {homeCategories.map((category) => (
             <CategoryCard key={category.slug} category={category} />
           ))}
         </div>
       </Section>
 
-      <section className="shell pb-6">
-        <div className="grid items-center gap-8 rounded-card bg-foam p-8 sm:p-12 lg:grid-cols-[1.4fr_1fr]">
-          <div>
-            <p className="eyebrow">Para operadores</p>
-            <h2 className="mt-2 text-3xl font-bold">
-              Opera passeios? Publique sua agenda no ToursFlow
-            </h2>
-            <p className="mt-3 max-w-xl text-ink-muted">
-              Quem gerencia embarcações, saídas e reservas no NauticFlow publica os passeios aqui e
-              alcança o turista que ainda não conhece a sua empresa.
-            </p>
+      {/* Alvo de "Como funciona" no header (`/#como-funciona`) — `scroll-mt-16`
+          compensa a altura do header sticky (h-16) pra não ficar escondida atrás
+          dele ao rolar até aqui. `bg-foam` diferencia esta seção (e o CTA final,
+          que mora no mesmo bloco) do branco liso das seções vizinhas. */}
+      <section id="como-funciona" className="scroll-mt-16 bg-foam py-14 sm:py-20">
+        <div className="shell">
+          <div className="grid gap-10 sm:grid-cols-3 sm:divide-x sm:divide-ink/15">
+            {HOW_IT_WORKS_STEPS.map((item, index) => (
+              <div key={item.title} className="group border-t border-ink/15 pt-5 sm:border-t-0 sm:px-8 sm:pt-0 sm:first:pl-0 sm:last:pr-0">
+                <div className="flex items-center gap-3">
+                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-sea shadow-card transition-transform duration-200 group-hover:-translate-y-0.5">
+                    <item.icon size={18} aria-hidden />
+                  </span>
+                  <span className="font-mono text-xs font-semibold text-sea">0{index + 1}</span>
+                </div>
+                <h3 className="mt-3 font-display text-lg font-bold text-ink">{item.title}</h3>
+                <p className="mt-2 text-sm text-ink-muted">{item.text}</p>
+              </div>
+            ))}
           </div>
-          <a href="https://nauticflow.com.br" className="btn-primary w-full sm:w-auto lg:justify-self-end">
-            Conhecer o NauticFlow
+          <Link href={routes.tours()} className="btn-primary mt-10 active:scale-[0.98]">
+            Buscar passeios
             <ArrowRight size={17} aria-hidden />
-          </a>
+          </Link>
         </div>
-      </section>
-
-      <section className="shell py-14">
-        <div className="grid gap-8 sm:grid-cols-3">
-          {[
-            {
-              title: 'Escolha a experiência',
-              text: 'Filtre por destino, tipo de embarcação e número de pessoas. Compare preço e duração lado a lado.',
-            },
-            {
-              title: 'Confira o embarque',
-              text: 'Todo anúncio mostra endereço, ponto de referência e antecedência recomendada antes de você decidir.',
-            },
-            {
-              title: 'Fale com o operador',
-              text: 'A operação é de empresas locais. Em breve, a reserva será feita direto por aqui.',
-            },
-          ].map((item, index) => (
-            <div key={item.title} className="border-t border-ink/15 pt-5">
-              <span className="font-mono text-xs font-semibold text-sea">0{index + 1}</span>
-              <h3 className="mt-2 font-display text-lg font-bold">{item.title}</h3>
-              <p className="mt-2 text-sm text-ink-muted">{item.text}</p>
-            </div>
-          ))}
-        </div>
-        <Link href={routes.tours()} className="btn-primary mt-10">
-          Buscar passeios
-          <ArrowRight size={17} aria-hidden />
-        </Link>
       </section>
     </>
   );

@@ -11,16 +11,32 @@ interface TourCardProps {
   tour: TourWithRelations;
   /** Primeiros cards da página carregam a imagem com prioridade (LCP). */
   priority?: boolean;
+  /**
+   * "Pessoas" já informado na busca (`/passeios?pessoas=N`) — repassado como
+   * dica de quantidade inicial na página do passeio (`BookingSelector`),
+   * nunca como filtro real (a API pública ainda não filtra por pessoas).
+   */
+  peopleParam?: number;
 }
 
-export function TourCard({ tour, priority = false }: TourCardProps) {
+export function TourCard({ tour, priority = false, peopleParam }: TourCardProps) {
   const cover = tour.images[0];
-  const href = routes.tour(tour);
+  const href = peopleParam ? `${routes.tour(tour)}?pessoas=${peopleParam}` : routes.tour(tour);
   const mainCategory = tour.categories[0];
 
   return (
-    <article className="group relative flex h-full flex-col overflow-hidden rounded-card border border-ink/10 bg-white shadow-card transition-shadow duration-200 hover:shadow-lift">
-      <div className="relative aspect-[4/3] overflow-hidden bg-foam">
+    <article className="group flex h-full flex-col overflow-hidden rounded-card border border-ink/10 bg-white shadow-card transition duration-200 hover:-translate-y-1 hover:shadow-lift">
+      {/* Link real e independente — nunca um stretched-link (`after:absolute
+          after:inset-0`) cobrindo o card inteiro. Cada alvo de toque (imagem,
+          título, "Ver passeio") é o seu próprio `<Link>`, sem nenhum
+          sobrepondo outro — no touch, tocar em qualquer um dos três navega,
+          sem depender de um overlay invisível que pudesse perder a
+          prioridade de toque pro botão visível por cima dele. */}
+      <Link
+        href={href}
+        aria-label={`Ver passeio ${tour.name}`}
+        className="relative block aspect-[4/3] overflow-hidden bg-foam transition active:scale-[0.99]"
+      >
         {cover ? (
           <Image
             src={cover.url}
@@ -41,12 +57,12 @@ export function TourCard({ tour, priority = false }: TourCardProps) {
             {mainCategory.name}
           </span>
         ) : null}
-      </div>
+      </Link>
 
       <div className="flex flex-1 flex-col gap-3 p-5">
         <div className="flex items-start justify-between gap-3">
           <h3 className="font-display text-lg font-bold leading-snug">
-            <Link href={href} className="after:absolute after:inset-0 after:content-['']">
+            <Link href={href} className="transition-colors duration-150 hover:text-sea active:text-sea-dark">
               {tour.name}
             </Link>
           </h3>
@@ -83,9 +99,12 @@ export function TourCard({ tour, priority = false }: TourCardProps) {
               {tour.operator.name}
             </p>
           </div>
-          <span className="relative z-10 rounded-full bg-ink px-4 py-2 text-sm font-semibold text-white transition-colors group-hover:bg-sea">
+          <Link
+            href={href}
+            className="rounded-full bg-ink px-4 py-2 text-sm font-semibold text-white transition active:scale-95 group-hover:bg-sea"
+          >
             Ver passeio
-          </span>
+          </Link>
         </div>
       </div>
     </article>
