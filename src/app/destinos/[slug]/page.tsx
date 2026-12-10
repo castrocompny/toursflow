@@ -15,10 +15,9 @@ interface PageProps {
   params: Promise<{ slug: string }>;
 }
 
-export async function generateStaticParams() {
-  const destinations = await listDestinations();
-  return destinations.map((destination) => ({ slug: destination.slug }));
-}
+// `listTours()` usa fetch no-store (catálogo sempre atual), então a rota é dinâmica de
+// propósito; sem isso, um destino que não existia no build quebra com DYNAMIC_SERVER_USAGE.
+export const dynamic = 'force-dynamic';
 
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { slug } = await params;

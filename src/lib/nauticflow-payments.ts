@@ -1,5 +1,6 @@
 import 'server-only';
 import type { NauticFlowBookingPaymentView, NauticFlowPaymentAttempt } from '@/types/payment';
+import type { NauticFlowBookingPaymentView, NauticFlowPaymentCreation } from '@/types/payment';
 import { PaymentApiError, isKnownPaymentErrorCode } from './payment-errors';
 import { getPaymentErrorMessage } from './payment-error-messages';
 
@@ -18,6 +19,8 @@ const TIMEOUT_MS = 8000;
 interface NauticFlowPaymentSuccessEnvelope<T> {
   data: T;
 }
+const PIX_CREATION_TIMEOUT_MS = 55_000;
+const PAYMENT_STATUS_TIMEOUT_MS = 8_000;
 
 interface NauticFlowPaymentErrorEnvelope {
   error?: { code?: string };
@@ -31,9 +34,11 @@ async function callNauticFlow<T>(
   body?: unknown,
 ): Promise<T> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timeoutMs = method === 'POST' ? PIX_CREATION_TIMEOUT_MS : PAYMENT_STATUS_TIMEOUT_MS;
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   let response: Response;
+  let responseBody: unknown = null;
   try {
     response = await fetch(url, {
       method,
@@ -45,6 +50,11 @@ async function callNauticFlow<T>(
       signal: controller.signal,
       cache: 'no-store',
     });
+    // O mesmo prazo cobre tanto a espera pelos cabeçalhos quanto a leitura do JSON.
+    const contentType = response.headers.get('content-type') ?? '';
+    if (contentType.includes('application/json')) {
+      responseBody = await response.json();
+    }
   } catch (error) {
     throw new PaymentApiError(
       503,
@@ -54,18 +64,6 @@ async function callNauticFlow<T>(
     );
   } finally {
     clearTimeout(timeout);
-  }
-
-  const contentType = response.headers.get('content-type') ?? '';
-  let responseBody: unknown = null;
-  if (contentType.includes('application/json')) {
-    try {
-      responseBody = await response.json();
-    } catch (error) {
-      throw new PaymentApiError(503, 'PAYMENT_SERVICE_UNAVAILABLE', 'Resposta inválida do serviço de pagamento.', {
-        cause: error,
-      });
-    }
   }
 
   if (!response.ok) {
@@ -80,6 +78,7 @@ async function callNauticFlow<T>(
   }
 
   const success = responseBody as NauticFlowPaymentSuccessEnvelope<T> | null;
+  const success = responseBody as { data?: T } | null;
   if (!success?.data) {
     throw new PaymentApiError(503, 'PAYMENT_SERVICE_UNAVAILABLE', 'Resposta inesperada do serviço de pagamento.');
   }
@@ -110,6 +109,11 @@ export async function createNauticFlowPayment(
   const url = `${baseUrl}/api/marketplace/bookings/${bookingId}/payment`;
 
   return callNauticFlow<NauticFlowPaymentAttempt>(
+): Promise<NauticFlowPaymentCreation> {
+  const { baseUrl, secret } = requireConfig();
+  const url = `${baseUrl}/api/marketplace/bookings/${bookingId}/payment`;
+
+  return callNauticFlow<NauticFlowPaymentCreation>(
     'POST',
     url,
     secret,

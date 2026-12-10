@@ -47,8 +47,10 @@ describe('ToursFlowPaymentClient', () => {
     return fetchSpy;
   }
 
+  const creation = { paymentId: 'payment-1', status: 'pending', paymentMethod: 'pix', amountCents: 15000, currency: 'BRL', pix: { ...successView.pix, encodedImage: 'imagem-teste' } };
+
   it('createPixPayment chama POST /api/bookings/{id}/payment com Idempotency-Key e paymentMethod:pix, nunca amount', async () => {
-    const fetchSpy = mockFetch({ ok: true, status: 201, body: { data: successView } });
+    const fetchSpy = mockFetch({ ok: true, status: 201, body: { data: creation } });
     const client = new ToursFlowPaymentClient();
 
     const result = await client.createPixPayment('bk-1', 'idem-1');
@@ -61,7 +63,12 @@ describe('ToursFlowPaymentClient', () => {
     const sentBody = JSON.parse(init.body);
     expect(sentBody).toEqual({ paymentMethod: 'pix' });
     expect(sentBody).not.toHaveProperty('amount');
-    expect(result.bookingId).toBe('bk-1');
+    expect(result).toEqual(creation);
+  });
+
+  it('rejeita formato de GET recebido no POST com código de resultado incerto', async () => {
+    mockFetch({ ok: true, status: 201, body: { data: successView } });
+    await expect(new ToursFlowPaymentClient().createPixPayment('bk-1', 'idem-1')).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
   });
 
   it('getBookingPaymentStatus chama GET /api/bookings/{id}/payment', async () => {

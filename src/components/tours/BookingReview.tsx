@@ -6,6 +6,16 @@ import { maskCpf, maskEmail, maskPhone } from '@/lib/customer-form';
 import { formatDepartureDateTime, formatPrice, priceTypeLabel } from '@/lib/format';
 import { MARKETPLACE_CANCELLATION_POLICY } from '@/lib/marketplace-cancellation-policy';
 
+/**
+ * Política de cancelamento exibida antes de confirmar: só os dados (resumo e
+ * termos), lidos no servidor pela página do passeio — este componente cliente
+ * nunca importa o módulo `server-only` da política.
+ */
+export interface ReviewCancellationPolicy {
+  summary: string;
+  terms: readonly string[];
+}
+
 interface BookingReviewProps {
   departure: Departure;
   quantity: number;
@@ -15,8 +25,14 @@ interface BookingReviewProps {
   onBack: () => void;
   /** Presente só quando `BOOKING_CHECKOUT_ENABLED` está ligada (`src/lib/feature-flags.ts`) — hoje nunca é passado pela UI real. */
   onConfirm?: () => void;
+  /**
+   * `true` depois de `409 MARKETPLACE_POLICY_CONFLICT`: a tentativa está
+   * bloqueada — nenhum botão de confirmação, só o aviso (`errorMessage`).
+   */
+  confirmationBlocked?: boolean;
   submitting?: boolean;
   errorMessage?: string | null;
+  cancellationPolicy?: ReviewCancellationPolicy;
 }
 
 /**
@@ -40,8 +56,10 @@ export function BookingReview({
   onEdit,
   onBack,
   onConfirm,
+  confirmationBlocked = false,
   submitting = false,
   errorMessage = null,
+  cancellationPolicy,
 }: BookingReviewProps) {
   const { date, time } = formatDepartureDateTime(departure.departsAt);
 
@@ -50,7 +68,7 @@ export function BookingReview({
       <p className="eyebrow">Revisão da reserva</p>
       <h3 className="mt-2 font-display text-xl font-bold">Confira os dados</h3>
       <p className="mt-2 text-sm text-ink-muted">
-        {onConfirm
+        {onConfirm || confirmationBlocked
           ? 'Confira os dados antes de confirmar a reserva.'
           : 'Reserva online chega em breve pelo ToursFlow. Por enquanto, confira o resumo abaixo.'}
       </p>
@@ -103,6 +121,18 @@ export function BookingReview({
         Valor estimado. O preço final é sempre confirmado pelo operador no momento da reserva.
       </p>
 
+      {cancellationPolicy ? (
+        <div className="mt-4 rounded-2xl bg-sand p-4 text-sm">
+          <p className="font-semibold">Política de cancelamento</p>
+          <p className="mt-2 text-ink-muted">{cancellationPolicy.summary}</p>
+          <ul className="mt-2 list-disc space-y-1 pl-5 text-ink-muted">
+            {cancellationPolicy.terms.map((term) => (
+              <li key={term}>{term}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
       {errorMessage ? (
         <p role="alert" className="mt-4 rounded-2xl bg-red-50 px-4 py-3 text-sm text-red-700">
           {errorMessage}
@@ -144,6 +174,7 @@ export function BookingReview({
         </section>
       ) : null}
       {onConfirm ? (
+      {onConfirm && !confirmationBlocked ? (
         <button
           type="button"
           onClick={onConfirm}

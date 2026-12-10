@@ -28,6 +28,7 @@
  * Idempotency-Key NOVA só cria outra tentativa se nenhuma estiver
  * `pending`/`paid` (índice único `payments_one_active_per_reservation`),
  * senão `PAYMENT_ALREADY_ACTIVE`; depois de `failed` é "retry legítimo".
+ * O POST retorna a cobrança; o GET retorna a visão da reserva.
  */
 
 /** Estados confirmados do payment endpoint — NUNCA acrescentar um valor não confirmado aqui (ver `ClientPaymentPhase` para estado derivado só na UI). */
@@ -41,7 +42,7 @@ export interface NauticFlowPixData {
   payload: string;
   /** Imagem do QR Code (base64), quando o NauticFlow devolve uma. */
   encodedImage?: string;
-  expirationDate: string;
+  expirationDate: string | null;
 }
 
 export interface NauticFlowPaymentInfo {
@@ -61,6 +62,17 @@ export interface NauticFlowPaymentAttempt {
 }
 
 /** "View" devolvida por `GET .../bookings/{id}` — e pela rota POST do ToursFlow, já normalizada. */
+/** Resultado do POST .../payment, na criação ou no replay. */
+export interface NauticFlowPaymentCreation {
+  paymentId: string;
+  status: PaymentStatus;
+  paymentMethod: 'pix';
+  amountCents: number;
+  currency: 'BRL';
+  pix?: NauticFlowPixData & { encodedImage: string };
+}
+
+/** Visão devolvida por GET .../bookings/{id}. */
 export interface NauticFlowBookingPaymentView {
   bookingId: string;
   bookingStatus: string;

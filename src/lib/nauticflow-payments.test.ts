@@ -22,6 +22,7 @@ describe('nauticflow-payments', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -49,6 +50,7 @@ describe('nauticflow-payments', () => {
         capturedInit = init;
         return jsonResponse(
           { data: { paymentId: 'pay-1', status: 'pending', paymentMethod: 'pix', amountCents: 15000, currency: 'BRL' } },
+          { data: { paymentId: 'payment-1', status: 'pending', paymentMethod: 'pix', amountCents: 15000, currency: 'BRL' } },
           { status: 201 },
         );
       }),
@@ -63,6 +65,7 @@ describe('nauticflow-payments', () => {
     expect(headers['X-ToursFlow-Client-Key']).toBe(CLIENT_KEY);
     expect(JSON.parse(String(capturedInit.body))).toEqual({ paymentMethod: 'pix' });
     expect(result.paymentId).toBe('pay-1');
+    expect(result).toEqual({ paymentId: 'payment-1', status: 'pending', paymentMethod: 'pix', amountCents: 15000, currency: 'BRL' });
     expect(JSON.stringify(result)).not.toContain('segredo-de-teste-nao-real');
   });
 
@@ -81,6 +84,86 @@ describe('nauticflow-payments', () => {
     expect(capturedInit.method).toBe('GET');
     expect((capturedInit.headers as Record<string, string>)['Idempotency-Key']).toBeUndefined();
     expect((capturedInit.headers as Record<string, string>)['X-ToursFlow-Client-Key']).toBe(CLIENT_KEY);
+  });
+
+  it.each(['cabeçalhos', 'corpo 201', 'corpo 502'] as const)('interrompe %s aos 55 s, sem novo POST', async (stage) => {
+    vi.useFakeTimers();
+    const fetchSpy = vi.fn((_url: string, init: RequestInit) => {
+      const signal = init.signal!;
+      if (stage === 'cabeçalhos') {
+        return new Promise<Response>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      }
+      // Entrega cabeçalhos perto do prazo e deixa o JSON incompleto até o abort.
+      const stream = new ReadableStream<Uint8Array>({ start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"data":'));
+        signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+      } });
+      return new Promise<Response>((resolve) => setTimeout(() => resolve(new Response(stream, {
+        status: stage === 'corpo 201' ? 201 : 502,
+        headers: { 'content-type': 'application/json' },
+      })), 54_500));
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    const settled = vi.fn();
+    void createNauticFlowPayment(BOOKING_ID, IDEMPOTENCY_KEY, CLIENT_KEY).then(
+      (value) => settled({ value }), (error) => settled({ error }),
+    );
+
+    await vi.advanceTimersByTimeAsync(54_999);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled.mock.calls).toEqual([[{ error: expect.objectContaining({ status: 503, code: 'PAYMENT_SERVICE_UNAVAILABLE' }) }]]);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0][1].signal?.aborted).toBe(true);
+    expect((fetchSpy.mock.calls[0][1].headers as Record<string, string>)['Idempotency-Key']).toBe(IDEMPOTENCY_KEY);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('obtém o pagamento e o QR se toda a resposta do POST chegar após 8 s, mas antes de 55 s', async () => {
+    vi.useFakeTimers();
+    const data = { paymentId: 'payment-1', status: 'pending', paymentMethod: 'pix', amountCents: 15000, currency: 'BRL', pix: { encodedImage: 'img-de-teste', payload: 'pix-de-teste', expirationDate: null } };
+    const fetchSpy = vi.fn((_url: string, { signal }: RequestInit) => new Promise<Response>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(jsonResponse({ data }, { status: 201 })), 47_600);
+      signal!.addEventListener('abort', () => { clearTimeout(timer); reject(signal!.reason); }, { once: true });
+    }));
+    vi.stubGlobal('fetch', fetchSpy);
+    const settled = vi.fn();
+    void createNauticFlowPayment(BOOKING_ID, IDEMPOTENCY_KEY, CLIENT_KEY).then(
+      (value) => settled({ value }), (error) => settled({ error }),
+    );
+
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(39_600);
+    expect(settled.mock.calls).toEqual([[{ value: data }]]);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('consulta o status com o prazo total de 8 s, inclusive se o corpo ficar incompleto', async () => {
+    vi.useFakeTimers();
+    const fetchSpy = vi.fn(async (_url: string, { signal }: RequestInit) => new Response(
+      new ReadableStream<Uint8Array>({ start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"data":'));
+        signal!.addEventListener('abort', () => controller.error(signal!.reason), { once: true });
+      } }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ));
+    vi.stubGlobal('fetch', fetchSpy);
+    const settled = vi.fn();
+    void getNauticFlowBookingStatus(BOOKING_ID, CLIENT_KEY).then(
+      (value) => settled({ value }), (error) => settled({ error }),
+    );
+
+    await vi.advanceTimersByTimeAsync(7_999);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled.mock.calls).toEqual([[{ error: expect.objectContaining({ status: 503, code: 'PAYMENT_SERVICE_UNAVAILABLE' }) }]]);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0][1].method).toBe('GET');
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('falha de rede (fetch rejeita) vira PAYMENT_SERVICE_UNAVAILABLE, nunca sucesso mockado', async () => {

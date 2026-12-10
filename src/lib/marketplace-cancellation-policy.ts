@@ -31,6 +31,26 @@ export interface MarketplaceCancellationPolicy {
   title: string;
   summary: string;
   /** Condições concretas, na ordem em que são exibidas. */
+import 'server-only';
+
+/**
+ * Política de cancelamento/reembolso do MARKETPLACE, enviada ao NauticFlow
+ * como `marketplacePolicy` em toda criação de reserva (contrato da API
+ * pública do NauticFlow, seção 12). O NauticFlow grava uma cópia imutável
+ * dela na reserva.
+ *
+ * Definida só no servidor: `createNauticFlowBooking` monta o campo a partir
+ * desta constante e nunca a partir do corpo enviado pelo navegador.
+ *
+ * Versionada: toda mudança de texto exige `version` nova. Mudar o texto e
+ * manter a versão faz um replay com a mesma Idempotency-Key responder
+ * `409 MARKETPLACE_POLICY_CONFLICT`.
+ */
+export interface MarketplaceCancellationPolicy {
+  id: string;
+  version: string;
+  title: string;
+  summary: string;
   terms: readonly string[];
 }
 
