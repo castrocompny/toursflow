@@ -1,4 +1,4 @@
-import type { NauticFlowBookingPaymentView } from '@/types/payment';
+import type { NauticFlowBookingPaymentView, NauticFlowPaymentCreation, PaymentStatus } from '@/types/payment';
 import {
   PAYMENT_NETWORK_ERROR_CODE,
   type ClientPaymentErrorCode,
@@ -16,7 +16,7 @@ import { isKnownPaymentErrorCode } from '@/lib/payment-errors';
  * `import 'server-only'`).
  */
 export interface PaymentClient {
-  createPixPayment(bookingId: string, idempotencyKey: string): Promise<NauticFlowBookingPaymentView>;
+  createPixPayment(bookingId: string, idempotencyKey: string): Promise<NauticFlowPaymentCreation>;
   getBookingPaymentStatus(bookingId: string): Promise<NauticFlowBookingPaymentView>;
 }
 
@@ -46,7 +46,7 @@ export class PaymentNotAvailableError extends Error {
  * produção é `PAYMENTS_UI_ENABLED`, não mais este client.
  */
 export class NotImplementedPaymentClient implements PaymentClient {
-  async createPixPayment(_bookingId: string, _idempotencyKey: string): Promise<NauticFlowBookingPaymentView> {
+  async createPixPayment(_bookingId: string, _idempotencyKey: string): Promise<NauticFlowPaymentCreation> {
     throw new PaymentNotAvailableError();
   }
 
@@ -55,15 +55,13 @@ export class NotImplementedPaymentClient implements PaymentClient {
   }
 }
 
-interface PaymentSuccessEnvelope {
-  data: NauticFlowBookingPaymentView;
-}
+
 
 interface PaymentErrorEnvelope {
   error?: { code?: string };
 }
 
-async function parseResponse(response: Response): Promise<NauticFlowBookingPaymentView> {
+async function parseResponse(response: Response): Promise<unknown> {
   let body: unknown;
   try {
     body = await response.json();
@@ -72,12 +70,26 @@ async function parseResponse(response: Response): Promise<NauticFlowBookingPayme
   }
 
   if (!response.ok) {
-    const rawCode = (body as PaymentErrorEnvelope).error?.code;
+    const rawCode = (body as PaymentErrorEnvelope | null)?.error?.code;
     const code: ClientPaymentErrorCode = isKnownPaymentErrorCode(rawCode) ? rawCode : 'INTERNAL_ERROR';
     throw new PaymentClientError(code, getClientPaymentErrorMessage(code));
   }
 
-  return (body as PaymentSuccessEnvelope).data;
+  return (body as { data?: unknown } | null)?.data;
+}
+
+const creationStatuses: ReadonlySet<unknown> = new Set<PaymentStatus>(['pending', 'paid', 'failed', 'refunded', 'partially_refunded']);
+
+function isPaymentCreation(value: unknown): value is NauticFlowPaymentCreation {
+  if (!value || typeof value !== 'object') return false;
+  const data = value as Partial<NauticFlowPaymentCreation>;
+  if (typeof data.paymentId !== 'string' || !data.paymentId || !creationStatuses.has(data.status)
+    || data.paymentMethod !== 'pix' || data.currency !== 'BRL' || typeof data.amountCents !== 'number'
+    || !Number.isSafeInteger(data.amountCents) || data.amountCents < 0) return false;
+  const pix = data.pix;
+  return pix === undefined || (!!pix && typeof pix.payload === 'string' && pix.payload.length > 0
+    && typeof pix.encodedImage === 'string'
+    && (pix.expirationDate === null || (typeof pix.expirationDate === 'string' && Number.isFinite(Date.parse(pix.expirationDate)))));
 }
 
 /**
@@ -87,7 +99,7 @@ async function parseResponse(response: Response): Promise<NauticFlowBookingPayme
  * nunca lê/conhece `TOURSFLOW_API_SECRET`.
  */
 export class ToursFlowPaymentClient implements PaymentClient {
-  async createPixPayment(bookingId: string, idempotencyKey: string): Promise<NauticFlowBookingPaymentView> {
+  async createPixPayment(bookingId: string, idempotencyKey: string): Promise<NauticFlowPaymentCreation> {
     let response: Response;
     try {
       response = await fetch(`/api/bookings/${bookingId}/payment`, {
@@ -101,7 +113,11 @@ export class ToursFlowPaymentClient implements PaymentClient {
     } catch {
       throw new PaymentClientError(PAYMENT_NETWORK_ERROR_CODE, getClientPaymentErrorMessage(PAYMENT_NETWORK_ERROR_CODE));
     }
-    return parseResponse(response);
+    const data = await parseResponse(response);
+    if (!isPaymentCreation(data)) {
+      throw new PaymentClientError('INTERNAL_ERROR', getClientPaymentErrorMessage('INTERNAL_ERROR'));
+    }
+    return data;
   }
 
   async getBookingPaymentStatus(bookingId: string): Promise<NauticFlowBookingPaymentView> {
@@ -111,6 +127,6 @@ export class ToursFlowPaymentClient implements PaymentClient {
     } catch {
       throw new PaymentClientError(PAYMENT_NETWORK_ERROR_CODE, getClientPaymentErrorMessage(PAYMENT_NETWORK_ERROR_CODE));
     }
-    return parseResponse(response);
+    return (await parseResponse(response)) as NauticFlowBookingPaymentView;
   }
 }

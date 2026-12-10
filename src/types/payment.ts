@@ -15,8 +15,7 @@
  *            X-ToursFlow-Client-Key: <hmac>
  *   Somente leitura, sem Idempotency-Key.
  *
- * Os dois devolvem a mesma "view" (booking + payment + pix opcional) —
- * `NauticFlowBookingPaymentView` abaixo.
+ * O POST retorna a cobrança; o GET retorna a visão da reserva.
  */
 
 /** Estados confirmados do payment endpoint — NUNCA acrescentar um valor não confirmado aqui (ver `ClientPaymentPhase` para estado derivado só na UI). */
@@ -30,7 +29,7 @@ export interface NauticFlowPixData {
   payload: string;
   /** Imagem do QR Code (base64), quando o NauticFlow devolve uma. */
   encodedImage?: string;
-  expirationDate: string;
+  expirationDate: string | null;
 }
 
 export interface NauticFlowPaymentInfo {
@@ -38,7 +37,17 @@ export interface NauticFlowPaymentInfo {
   method: PaymentMethod;
 }
 
-/** "View" devolvida tanto por `POST .../payment` quanto por `GET .../bookings/{id}`. */
+/** Resultado do POST .../payment, na criação ou no replay. */
+export interface NauticFlowPaymentCreation {
+  paymentId: string;
+  status: PaymentStatus;
+  paymentMethod: 'pix';
+  amountCents: number;
+  currency: 'BRL';
+  pix?: NauticFlowPixData & { encodedImage: string };
+}
+
+/** Visão devolvida por GET .../bookings/{id}. */
 export interface NauticFlowBookingPaymentView {
   bookingId: string;
   bookingStatus: string;

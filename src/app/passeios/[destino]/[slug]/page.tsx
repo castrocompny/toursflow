@@ -17,6 +17,8 @@ import { formatDuration, formatLocation } from '@/lib/format';
 import { routes } from '@/lib/routes';
 import { pageMetadata, toSafeJsonLdScript } from '@/lib/seo';
 import { site } from '@/lib/site';
+import { BOOKING_CHECKOUT_ENABLED } from '@/lib/feature-flags';
+import { MARKETPLACE_CANCELLATION_POLICY } from '@/lib/marketplace-cancellation-policy';
 
 interface PageProps {
   /** Next.js 15: `params` de página passou a ser assíncrono — sempre `await` antes de usar. */
@@ -152,7 +154,19 @@ export default async function TourPage({ params }: PageProps) {
               Datas e horários disponíveis
             </h2>
             <div className="mt-6">
-              <BookingSelector departures={departures} />
+              <BookingSelector
+                departures={departures}
+                // Só os dados (resumo e termos) atravessam para o componente cliente,
+                // e só com reserva online — mesma fonte da política enviada ao NauticFlow.
+                cancellationPolicy={
+                  BOOKING_CHECKOUT_ENABLED
+                    ? {
+                        summary: MARKETPLACE_CANCELLATION_POLICY.summary,
+                        terms: [...MARKETPLACE_CANCELLATION_POLICY.terms],
+                      }
+                    : undefined
+                }
+              />
             </div>
           </section>
 
@@ -190,9 +204,22 @@ export default async function TourPage({ params }: PageProps) {
             <h2 id="cancelamento" className="text-2xl font-bold">
               Política de cancelamento
             </h2>
-            <p className="mt-4 rounded-card border border-ink/10 bg-sand p-5 text-sm text-ink-muted">
-              {tour.cancellationPolicy}
-            </p>
+            {BOOKING_CHECKOUT_ENABLED ? (
+              // Com reserva online, o turista vê a mesma política que a reserva
+              // registra no NauticFlow (marketplacePolicy, contrato §12).
+              <div className="mt-4 rounded-card border border-ink/10 bg-sand p-5 text-sm text-ink-muted">
+                <p>{MARKETPLACE_CANCELLATION_POLICY.summary}</p>
+                <ul className="mt-3 list-disc space-y-2 pl-5">
+                  {MARKETPLACE_CANCELLATION_POLICY.terms.map((term) => (
+                    <li key={term}>{term}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <p className="mt-4 rounded-card border border-ink/10 bg-sand p-5 text-sm text-ink-muted">
+                {tour.cancellationPolicy}
+              </p>
+            )}
           </section>
 
           <section aria-labelledby="operador">

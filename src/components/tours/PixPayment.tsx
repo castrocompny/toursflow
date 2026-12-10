@@ -1,17 +1,24 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { PaymentClientError, type PaymentClient } from '@/lib/payment-client';
+import { PAYMENT_NETWORK_ERROR_CODE, type ClientPaymentErrorCode } from '@/lib/payment-error-messages';
 import { formatPrice, centsToReais } from '@/lib/format';
-import { formatCountdown, isHoldExpired, msUntilExpiry } from '@/lib/hold-countdown';
+import { formatCountdown } from '@/lib/hold-countdown';
 import type { NauticFlowBookingPaymentView } from '@/types/payment';
+import { PixRecovery } from './PixRecovery';
 
 const POLL_INTERVAL_MS = 5000;
 
-type Phase = 'creating' | 'pending' | 'paid' | 'failed' | 'refunded' | 'partially_refunded' | 'expired' | 'error';
+type Phase = 'creating' | 'pending' | 'paid' | 'failed' | 'refunded' | 'partially_refunded' | 'expired' | 'error' | 'verifying';
+type PixDisplay = Pick<NauticFlowBookingPaymentView, 'totalCents' | 'pix'> & { holdExpiresAt?: string };
+const UNCERTAIN_CREATION_CODES = new Set<ClientPaymentErrorCode>([
+  'PAYMENT_PROVIDER_ERROR', 'PAYMENT_SERVICE_UNAVAILABLE', PAYMENT_NETWORK_ERROR_CODE, 'INTERNAL_ERROR',
+]);
 
 interface PixPaymentProps {
   bookingId: string;
+  holdExpiresAt?: string;
   /** Uma key por tentativa lógica de pagamento — gerada/mantida pelo `BookingSelector`, mesmo padrão de `resolveIdempotencyKey()` do booking. */
   idempotencyKey: string;
   paymentClient: PaymentClient;
@@ -26,18 +33,20 @@ interface PixPaymentProps {
  * ToursFlow — `/api/bookings/[bookingId]/payment` — nunca o
  * NauticFlow/Asaas diretamente).
  *
- * `expired` é sempre calculado no cliente (`isHoldExpired` sobre
- * `pix.expirationDate`, com fallback pra `holdExpiresAt`) — nunca um
- * status que o NauticFlow devolve. `manual_review` foi removido: não é
- * um `PaymentStatus` confirmado no contrato real.
+ * O fim da vaga ou do QR interrompe a exibição, não a verificação do Pix.
  */
-export function PixPayment({ bookingId, idempotencyKey, paymentClient, onPaid }: PixPaymentProps) {
+export function PixPayment({ bookingId, holdExpiresAt, idempotencyKey, paymentClient, onPaid }: PixPaymentProps) {
   const [phase, setPhase] = useState<Phase>('creating');
-  const [view, setView] = useState<NauticFlowBookingPaymentView | null>(null);
+  const [view, setView] = useState<PixDisplay | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const onPaidRef = useRef(onPaid);
   onPaidRef.current = onPaid;
+  const onRecoveredPaid = useCallback((data: NauticFlowBookingPaymentView) => onPaidRef.current(data), []);
+  const holdDeadline = Date.parse(view?.holdExpiresAt ?? holdExpiresAt ?? '');
+  const qrDeadline = Date.parse(view?.pix?.expirationDate ?? '');
+  const deadline = Number.isFinite(qrDeadline) ? Math.min(holdDeadline, qrDeadline) : holdDeadline;
+  const deadlineReached = phase === 'pending' && Number.isFinite(deadline) && now >= deadline;
 
   useEffect(() => {
     let cancelled = false;
@@ -46,10 +55,20 @@ export function PixPayment({ bookingId, idempotencyKey, paymentClient, onPaid }:
       try {
         const data = await paymentClient.createPixPayment(bookingId, idempotencyKey);
         if (cancelled) return;
-        setView(data);
-        setPhase(data.payment?.status ?? 'pending');
+        setNow(Date.now());
+        setView({ totalCents: data.amountCents, pix: data.status === 'pending' ? data.pix : undefined });
+        // O POST não contém os dados da reserva necessários para o voucher.
+        setPhase(data.status === 'paid' ? 'verifying' : data.status);
       } catch (error) {
         if (cancelled) return;
+        if (error instanceof PaymentClientError && error.code === 'HOLD_EXPIRED') {
+          setPhase('expired');
+          return;
+        }
+        if (error instanceof PaymentClientError && UNCERTAIN_CREATION_CODES.has(error.code)) {
+          setPhase('verifying');
+          return;
+        }
         setErrorMessage(error instanceof PaymentClientError ? error.message : 'Pagamento Pix ainda não está disponível.');
         setPhase('error');
       }
@@ -63,13 +82,16 @@ export function PixPayment({ bookingId, idempotencyKey, paymentClient, onPaid }:
   }, [bookingId, idempotencyKey]);
 
   useEffect(() => {
-    if (phase !== 'pending') return;
-    if (!view) return;
+    if (phase !== 'pending' || !view || deadlineReached) return;
+    let cancelled = false;
 
     const interval = setInterval(async () => {
-      setNow(Date.now());
+      const checkedAt = Date.now();
+      setNow(checkedAt);
+      if (checkedAt >= deadline) return;
       try {
         const updated = await paymentClient.getBookingPaymentStatus(bookingId);
+        if (cancelled || Date.now() >= deadline) return;
         setView(updated);
         const status = updated.payment?.status ?? 'pending';
         if (status === 'paid') {
@@ -83,21 +105,35 @@ export function PixPayment({ bookingId, idempotencyKey, paymentClient, onPaid }:
       }
     }, POLL_INTERVAL_MS);
 
-    return () => clearInterval(interval);
-  }, [phase, view, bookingId, paymentClient]);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [phase, view, bookingId, paymentClient, deadline, deadlineReached]);
 
-  // Expiração detectada localmente, mesmo antes do servidor confirmar —
-  // usa a expiração do próprio Pix quando existe, senão a do hold.
   useEffect(() => {
-    if (phase !== 'pending' || !view) return;
-    const expiresAt = view.pix?.expirationDate ?? view.holdExpiresAt;
-    if (isHoldExpired(expiresAt, now)) setPhase('expired');
-  }, [phase, view, now]);
+    if (phase !== 'pending' || !Number.isFinite(deadline) || deadlineReached) return;
+    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, deadline - Date.now()));
+    return () => clearTimeout(timer);
+  }, [phase, deadline, deadlineReached]);
 
   if (phase === 'creating') {
     return (
       <div className="rounded-card border border-ink/10 bg-white p-6">
         <p className="text-sm text-ink-muted">Gerando Pix...</p>
+      </div>
+    );
+  }
+
+  if (phase === 'verifying') {
+    return <PixRecovery bookingId={bookingId} paymentClient={paymentClient} onPaid={onRecoveredPaid} />;
+  }
+
+  if (phase === 'expired' || deadlineReached) {
+    return (
+      <div className="space-y-3">
+        <p className="text-sm text-ink-muted">O prazo para usar este Pix terminou. Ainda é possível verificar se o pagamento foi recebido.</p>
+        <PixRecovery bookingId={bookingId} paymentClient={paymentClient} onPaid={onRecoveredPaid} />
       </div>
     );
   }
@@ -145,18 +181,8 @@ export function PixPayment({ bookingId, idempotencyKey, paymentClient, onPaid }:
     );
   }
 
-  if (phase === 'expired') {
-    return (
-      <div className="rounded-card border border-ink/10 bg-white p-6">
-        <p role="alert" className="text-sm text-red-700">
-          O Pix expirou antes do pagamento ser confirmado.
-        </p>
-      </div>
-    );
-  }
-
   // phase === 'pending'
-  if (!view.pix) {
+  if (!view.pix || !Number.isFinite(deadline)) {
     return (
       <div className="rounded-card border border-ink/10 bg-white p-6">
         <p className="text-sm text-ink-muted">Aguardando confirmação...</p>
@@ -164,7 +190,7 @@ export function PixPayment({ bookingId, idempotencyKey, paymentClient, onPaid }:
     );
   }
 
-  const remaining = msUntilExpiry(view.pix.expirationDate, now);
+  const remaining = deadline - now;
 
   return (
     <div className="rounded-card border border-ink/10 bg-white p-6">

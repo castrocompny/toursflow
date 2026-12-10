@@ -92,6 +92,7 @@ describe('createNauticFlowBooking', () => {
       departureId: input.departureId,
       quantity: 2,
       customer: input.customer,
+      marketplacePolicy: expect.objectContaining({ id: 'toursflow-standard', version: '2026-10' }),
     });
 
     expect(result.status).toBe(201);
@@ -99,6 +100,81 @@ describe('createNauticFlowBooking', () => {
     expect(result.data.bookingId).toBe('booking-1');
     // A resposta nunca deve conter o segredo em nenhum campo.
     expect(JSON.stringify(result)).not.toContain('segredo-de-teste-nao-real');
+  });
+
+  describe('marketplacePolicy (contrato NauticFlow §12)', () => {
+    type SentBody = { marketplacePolicy?: Record<string, unknown> };
+
+    function stubCreated(captured: { bodies: SentBody[]; keys: string[] }) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (_url: string, init: RequestInit) => {
+          captured.bodies.push(JSON.parse(String(init.body)) as SentBody);
+          captured.keys.push((init.headers as Record<string, string>)['Idempotency-Key']);
+          return jsonResponse({ data: { bookingId: 'booking-1', status: 'pendente' } }, { status: 201 });
+        }),
+      );
+    }
+
+    /** Limites do §12, medidos em code points depois do trim. */
+    function codePoints(value: unknown): number {
+      return typeof value === 'string' ? [...value.trim()].length : -1;
+    }
+
+    it('envia a política oficial do marketplace, definida no servidor e dentro dos limites do contrato', async () => {
+      const captured = { bodies: [] as SentBody[], keys: [] as string[] };
+      stubCreated(captured);
+
+      await createNauticFlowBooking(input, IDEMPOTENCY_KEY, CLIENT_KEY);
+
+      const policy = captured.bodies[0].marketplacePolicy;
+      expect(policy).toMatchObject({ id: 'toursflow-standard', version: '2026-10', title: 'Cancelamento e reembolso' });
+      expect(Object.keys(policy ?? {}).sort()).toEqual(['id', 'summary', 'terms', 'title', 'version']);
+      expect(codePoints(policy?.id)).toBeGreaterThan(0);
+      expect(codePoints(policy?.id)).toBeLessThanOrEqual(100);
+      expect(codePoints(policy?.version)).toBeGreaterThan(0);
+      expect(codePoints(policy?.version)).toBeLessThanOrEqual(50);
+      expect(codePoints(policy?.title)).toBeGreaterThan(0);
+      expect(codePoints(policy?.title)).toBeLessThanOrEqual(200);
+      expect(codePoints(policy?.summary)).toBeGreaterThan(0);
+      expect(codePoints(policy?.summary)).toBeLessThanOrEqual(2000);
+      const terms = policy?.terms as unknown[];
+      expect(Array.isArray(terms)).toBe(true);
+      expect(terms.length).toBeGreaterThanOrEqual(1);
+      expect(terms.length).toBeLessThanOrEqual(20);
+      for (const term of terms) {
+        expect(codePoints(term)).toBeGreaterThan(0);
+        expect(codePoints(term)).toBeLessThanOrEqual(1000);
+      }
+    });
+
+    it('ignora qualquer marketplacePolicy que chegue junto do input do navegador', async () => {
+      const captured = { bodies: [] as SentBody[], keys: [] as string[] };
+      stubCreated(captured);
+      const forged = {
+        ...input,
+        marketplacePolicy: { id: 'forjada', version: '1', title: 'x', summary: 'Reembolso total sempre', terms: ['forjado'] },
+      } as unknown as BookingRequestInput;
+
+      await createNauticFlowBooking(forged, IDEMPOTENCY_KEY, CLIENT_KEY);
+
+      const sent = JSON.stringify(captured.bodies[0]);
+      expect(captured.bodies[0].marketplacePolicy).toMatchObject({ id: 'toursflow-standard', version: '2026-10' });
+      expect(sent).not.toContain('forjad');
+      expect(sent).not.toContain('Reembolso total sempre');
+    });
+
+    it('repetição com a mesma Idempotency-Key envia a mesma chave e a mesma política', async () => {
+      const captured = { bodies: [] as SentBody[], keys: [] as string[] };
+      stubCreated(captured);
+
+      await createNauticFlowBooking(input, IDEMPOTENCY_KEY, CLIENT_KEY);
+      await createNauticFlowBooking(input, IDEMPOTENCY_KEY, CLIENT_KEY);
+
+      expect(captured.keys).toEqual([IDEMPOTENCY_KEY, IDEMPOTENCY_KEY]);
+      expect(captured.bodies[0].marketplacePolicy).toBeDefined();
+      expect(captured.bodies[1].marketplacePolicy).toEqual(captured.bodies[0].marketplacePolicy);
+    });
   });
 
   it('trata URL com barra final sem duplicar a barra', async () => {
@@ -141,6 +217,20 @@ describe('createNauticFlowBooking', () => {
       status: 409,
       code: 'INSUFFICIENT_CAPACITY',
     });
+  });
+
+  it('preserva status 409 + code MARKETPLACE_POLICY_CONFLICT, com a mensagem curada, sem repetir o POST', async () => {
+    const fetchSpy = vi.fn(async () =>
+      jsonResponse({ error: { code: 'MARKETPLACE_POLICY_CONFLICT', message: 'texto bruto do NauticFlow' } }, { status: 409 }),
+    );
+    vi.stubGlobal('fetch', fetchSpy);
+
+    await expect(createNauticFlowBooking(input, IDEMPOTENCY_KEY, CLIENT_KEY)).rejects.toMatchObject({
+      status: 409,
+      code: 'MARKETPLACE_POLICY_CONFLICT',
+      message: 'Já existe uma reserva ligada a esta tentativa. Fale com o suporte para verificar o status antes de tentar novamente.',
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
   it('preserva status 409 + code IDEMPOTENCY_CONFLICT', async () => {

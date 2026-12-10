@@ -43,7 +43,7 @@ const available: Departure = {
   soldOut: false,
 };
 
-const BOOKING_ID = 'bk-real-1';
+const BOOKING_ID = '9c858901-8a57-4791-81fe-4c455b099bc9';
 
 const successBookingData = {
   bookingId: BOOKING_ID,
@@ -79,7 +79,7 @@ function paymentView(status: 'pending' | 'paid') {
  * chamada fora das três esperadas lança, para nunca passar batido uma
  * chamada indevida.
  */
-function makeRoutedFetch() {
+function makeRoutedFetch({ uncertainPayment = false } = {}) {
   const fn = vi.fn(async (url: string, init?: any) => {
     const method = init?.method ?? 'GET';
 
@@ -87,7 +87,13 @@ function makeRoutedFetch() {
       return { ok: true, status: 201, json: async () => ({ data: successBookingData }), headers: { get: () => null } };
     }
     if (url === `/api/bookings/${BOOKING_ID}/payment` && method === 'POST') {
-      return { ok: true, status: 201, json: async () => ({ data: paymentView('pending') }) };
+      if (uncertainPayment) {
+        return new Response(JSON.stringify({ error: { code: 'PAYMENT_PROVIDER_ERROR', message: 'Resposta incerta' } }), { status: 502 });
+      }
+      return Response.json({ data: {
+        paymentId: 'payment-1', status: 'pending', paymentMethod: 'pix', amountCents: 15000, currency: 'BRL',
+        pix: { ...paymentView('pending').pix, encodedImage: 'imagem-teste' },
+      } }, { status: 201 });
     }
     if (url === `/api/bookings/${BOOKING_ID}/payment` && method === 'GET') {
       return { ok: true, status: 200, json: async () => ({ data: paymentView('paid') }) };
@@ -121,10 +127,13 @@ function fillAndReview() {
 describe('BookingSelector — integração do fluxo de pagamento (PAYMENTS_UI_ENABLED mockada true)', () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    sessionStorage.clear();
   });
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
+    sessionStorage.clear();
     routerRefresh.mockClear();
     vi.useRealTimers();
     vi.unstubAllGlobals();
@@ -176,5 +185,81 @@ describe('BookingSelector — integração do fluxo de pagamento (PAYMENTS_UI_EN
 
     // Nunca recriado no polling: um único POST de criação durante todo o fluxo.
     expect(paymentPostCalls(fetchSpy)).toHaveLength(1);
+  });
+
+  it('após recarregar com Pix de resultado incerto, consulta a reserva original sem enviar outro POST', async () => {
+    const fetchSpy = makeRoutedFetch({ uncertainPayment: true });
+    let storedAtPost: unknown;
+    let statusReads = 0;
+    const originalFetch = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (url === `/api/bookings/${BOOKING_ID}/payment` && init?.method === 'POST') {
+        storedAtPost = Object.values(sessionStorage).map((value) => JSON.parse(value));
+      }
+      if (url === `/api/bookings/${BOOKING_ID}/payment` && (init?.method ?? 'GET') === 'GET' && statusReads++ === 0) {
+        return new Response(JSON.stringify({ data: { ...paymentView('pending'), payment: null, pix: undefined } }));
+      }
+      return originalFetch(url, init);
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const { unmount } = render(<BookingSelector departures={[available]} />);
+    fillAndReview();
+    fireEvent.click(screen.getByRole('button', { name: /confirmar reserva/i }));
+    await flush();
+    fireEvent.click(screen.getByRole('button', { name: /pagar com pix/i }));
+    await flush();
+    expect(paymentPostCalls(fetchSpy)).toHaveLength(1);
+    expect(paymentPostCalls(fetchSpy)[0][1].headers['Idempotency-Key']).toMatch(UUID_RE);
+
+    unmount();
+    const beforeReload = fetchSpy.mock.calls.length;
+    render(<BookingSelector departures={[available]} />);
+    await flush();
+
+    const afterReload = fetchSpy.mock.calls.slice(beforeReload).map(([url, init]) => [init?.method ?? 'GET', url]);
+    expect(afterReload).toEqual([['GET', `/api/bookings/${BOOKING_ID}/payment`]]);
+    expect(storedAtPost).toEqual([{
+      bookingId: BOOKING_ID,
+      idempotencyKey: paymentPostCalls(fetchSpy)[0][1].headers['Idempotency-Key'],
+    }]);
+    expect(screen.getByText(/pix recebido/i)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /continuar reserva/i })).toBeNull();
+  });
+
+  it('não envia Pix quando não consegue salvar a tentativa antes do POST', async () => {
+    const fetchSpy = makeRoutedFetch();
+    vi.stubGlobal('fetch', fetchSpy);
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('storage bloqueado'); });
+
+    render(<BookingSelector departures={[available]} />);
+    fillAndReview();
+    fireEvent.click(screen.getByRole('button', { name: /confirmar reserva/i }));
+    await flush();
+    fireEvent.click(screen.getByRole('button', { name: /pagar com pix/i }));
+    await flush();
+
+    expect(paymentPostCalls(fetchSpy)).toHaveLength(0);
+    expect(screen.getByRole('alert').textContent).toMatch(/não foi possível guardar/i);
+  });
+
+  it('se a consulta de recuperação falhar, permite verificar novamente sem nenhum POST', async () => {
+    sessionStorage.setItem(`toursflow:pix-attempt:v1:${window.location.pathname}`, JSON.stringify({
+      bookingId: BOOKING_ID, idempotencyKey: crypto.randomUUID(),
+    }));
+    const fetchSpy = makeRoutedFetch();
+    fetchSpy.mockRejectedValueOnce(new Error('conexão indisponível'));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    render(<BookingSelector departures={[]} />);
+    await flush();
+    expect(screen.getByRole('status').textContent).toMatch(/não foi possível consultar/i);
+    fireEvent.click(screen.getByRole('button', { name: /verificar pagamento/i }));
+    await flush();
+    expect(screen.getByRole('status').textContent).toBe('Pix recebido');
+    expect(fetchSpy.mock.calls.map(([url, init]) => [init?.method, url])).toEqual([
+      ['GET', `/api/bookings/${BOOKING_ID}/payment`],
+      ['GET', `/api/bookings/${BOOKING_ID}/payment`],
+    ]);
   });
 });

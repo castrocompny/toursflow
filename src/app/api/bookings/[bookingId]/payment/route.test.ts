@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PaymentApiError } from '@/lib/payment-errors';
 import { createToursFlowClientKey } from '@/lib/toursflow-client-key';
-import type { NauticFlowBookingPaymentView } from '@/types/payment';
+import type { NauticFlowBookingPaymentView, NauticFlowPaymentCreation } from '@/types/payment';
 
 vi.mock('@/lib/nauticflow-payments', () => ({
   createNauticFlowPayment: vi.fn(),
@@ -33,6 +33,11 @@ const successView: NauticFlowBookingPaymentView = {
   totalCents: 15000,
   payment: { status: 'pending', method: 'pix' },
   pix: { payload: 'codigo-pix', expirationDate: '2026-09-01T12:15:00Z' },
+};
+
+const successCreation: NauticFlowPaymentCreation = {
+  paymentId: 'payment-1', status: 'pending', paymentMethod: 'pix', amountCents: 15000, currency: 'BRL',
+  pix: { payload: 'codigo-pix', encodedImage: 'imagem-teste', expirationDate: null },
 };
 
 function makePostRequest(body: unknown = { paymentMethod: 'pix' }, headers: Record<string, string> = {}) {
@@ -73,14 +78,13 @@ describe('POST /api/bookings/[bookingId]/payment', () => {
   });
 
   it('cria Pix corretamente: chama o client server-only com bookingId/idempotencyKey/clientKey, devolve 201', async () => {
-    vi.mocked(createNauticFlowPayment).mockResolvedValue(successView);
+    vi.mocked(createNauticFlowPayment).mockResolvedValue(successCreation);
 
     const res = await POST(makePostRequest(), { params: Promise.resolve({ bookingId: BOOKING_ID }) });
 
     expect(res.status).toBe(201);
     const body = await res.json();
-    expect(body.data.bookingId).toBe(BOOKING_ID);
-    expect(body.data.pix.payload).toBe('codigo-pix');
+    expect(body.data).toEqual(successCreation);
 
     expect(createNauticFlowPayment).toHaveBeenCalledTimes(1);
     const [sentBookingId, sentIdempotencyKey, sentClientKey] = vi.mocked(createNauticFlowPayment).mock.calls[0];
@@ -90,7 +94,7 @@ describe('POST /api/bookings/[bookingId]/payment', () => {
   });
 
   it('IGNORA X-ToursFlow-Client-Key enviado pelo navegador — sempre recalcula server-side', async () => {
-    vi.mocked(createNauticFlowPayment).mockResolvedValue(successView);
+    vi.mocked(createNauticFlowPayment).mockResolvedValue(successCreation);
 
     const forjada = 'f'.repeat(64);
     await POST(makePostRequest({ paymentMethod: 'pix' }, { 'x-toursflow-client-key': forjada }), {
@@ -103,7 +107,7 @@ describe('POST /api/bookings/[bookingId]/payment', () => {
   });
 
   it('nunca aceita amount no corpo — mesmo se o cliente mandar, não é repassado', async () => {
-    vi.mocked(createNauticFlowPayment).mockResolvedValue(successView);
+    vi.mocked(createNauticFlowPayment).mockResolvedValue(successCreation);
 
     await POST(makePostRequest({ paymentMethod: 'pix', amount: 999999 }), { params: Promise.resolve({ bookingId: BOOKING_ID }) });
 
@@ -319,7 +323,7 @@ describe('Cache-Control (achado de auditoria corrigido, MEDIUM-2): nunca public/
   }
 
   it('sucesso (201, criação de Pix)', async () => {
-    vi.mocked(createNauticFlowPayment).mockResolvedValue(successView);
+    vi.mocked(createNauticFlowPayment).mockResolvedValue(successCreation);
     const res = await POST(makePostRequest(), { params: Promise.resolve({ bookingId: BOOKING_ID }) });
     assertNoStore(res);
   });

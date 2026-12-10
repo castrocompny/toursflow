@@ -176,6 +176,16 @@ describe('submitBooking', () => {
     }
   });
 
+  it('409 MARKETPLACE_POLICY_CONFLICT -> code preservado e mensagem de suporte, uma só chamada com a mesma key', async () => {
+    const fetchSpy = mockFetchOnce({ ok: false, status: 409, body: { error: { code: 'MARKETPLACE_POLICY_CONFLICT', message: 'bruto' } } });
+
+    const result = await submitBooking(validPayload, IDEMPOTENCY_KEY);
+
+    expect(result).toEqual({ ok: false, code: 'MARKETPLACE_POLICY_CONFLICT', message: 'Já existe uma reserva ligada a esta tentativa. Fale com o suporte para verificar o status antes de tentar novamente.' });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0][1].headers['Idempotency-Key']).toBe(IDEMPOTENCY_KEY);
+  });
+
   it('código de erro desconhecido/malformado cai em INTERNAL_ERROR, nunca lança', async () => {
     mockFetchOnce({ ok: false, status: 500, body: { error: { code: 'ALGO_NUNCA_VISTO' } } });
     const result = await submitBooking(validPayload, IDEMPOTENCY_KEY);
