@@ -55,7 +55,14 @@ const TRANSACTIONAL_PREVIEW_BUILD = isTransactionalPreviewBuild(
  * flag não depende de nenhum trabalho técnico adicional, só da decisão
  * de expor o fluxo publicamente (equipe operacional pronta para
  * acompanhar holds).
+ *
+ * **`true` só nesta branch (`e2e/real-payment`), de propósito — não
+ * mergear em `main` assim.** Ligada aqui exclusivamente para permitir o
+ * primeiro teste real (Preview Deployment isolado, `main`/Production
+ * continuam com a flag `false`), decisão explícita de negócio registrada
+ * em `docs/DECISIONS.md`.
  */
+export const BOOKING_CHECKOUT_ENABLED = true;
 export const BOOKING_CHECKOUT_ENABLED = TRANSACTIONAL_PREVIEW_BUILD;
 
 /**
@@ -79,5 +86,14 @@ export const BOOKING_CHECKOUT_ENABLED = TRANSACTIONAL_PREVIEW_BUILD;
  *    `src/lib/payment-client.ts` tiver uma implementação real (não
  *    `NotImplementedPaymentClient`).
  * 3. Revisão explícita autorizando expor o fluxo publicamente.
+ *
+ * **`true` só nesta branch (`e2e/real-payment`), de propósito — não
+ * mergear em `main` assim.** As três condições acima já estão satisfeitas
+ * (`MARKETPLACE_PAYMENTS_ENABLED = true` em produção no NauticFlow,
+ * contrato real implementado desde o ADR-011, revisão explícita desta
+ * tarefa) — ligada aqui exclusivamente para o primeiro teste real E2E,
+ * isolado em Preview Deployment. `main`/Production continuam com a flag
+ * `false`.
  */
+export const PAYMENTS_UI_ENABLED = true;
 export const PAYMENTS_UI_ENABLED = TRANSACTIONAL_PREVIEW_BUILD;
