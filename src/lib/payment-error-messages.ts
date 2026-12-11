@@ -17,7 +17,7 @@ export const PAYMENT_ERROR_MESSAGES: Record<PaymentErrorCode, string> = {
   HOLD_EXPIRED: 'O tempo da sua reserva expirou antes do pagamento ser iniciado.',
   PAYMENT_METHOD_NOT_SUPPORTED: 'Esta forma de pagamento não está disponível no momento.',
   PAYMENT_IDEMPOTENCY_CONFLICT:
-    'Detectamos uma tentativa anterior com dados diferentes. Atualize a página e tente novamente.',
+    'Detectamos um conflito com uma tentativa anterior. Verifique o pagamento desta reserva.',
   PAYMENT_ALREADY_ACTIVE: 'Já existe um pagamento em andamento para esta reserva.',
   PAYMENT_PROVIDER_NOT_ENABLED: 'Pagamento online ainda não está disponível. Volte em breve.',
   // Defesa residual: a UI e `/api/bookings` já exigem CPF válido antes de

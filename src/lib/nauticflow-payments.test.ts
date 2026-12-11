@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PaymentApiError } from './payment-errors';
 import { getPaymentErrorMessage } from './payment-error-messages';
-import { createNauticFlowPayment, getNauticFlowBookingStatus, mergePaymentAttemptIntoView } from './nauticflow-payments';
-import type { NauticFlowBookingPaymentView, NauticFlowPaymentAttempt } from '@/types/payment';
+import { createNauticFlowPayment, getNauticFlowBookingStatus } from './nauticflow-payments';
+import type { NauticFlowBookingPaymentView } from '@/types/payment';
 
 const BOOKING_ID = '9c858901-8a57-4791-81fe-4c455b099bc9';
 const IDEMPOTENCY_KEY = 'b1f4a6c2-2222-4444-8888-0123456789ab';
@@ -50,7 +50,6 @@ describe('nauticflow-payments', () => {
         capturedInit = init;
         return jsonResponse(
           { data: { paymentId: 'pay-1', status: 'pending', paymentMethod: 'pix', amountCents: 15000, currency: 'BRL' } },
-          { data: { paymentId: 'payment-1', status: 'pending', paymentMethod: 'pix', amountCents: 15000, currency: 'BRL' } },
           { status: 201 },
         );
       }),
@@ -65,7 +64,7 @@ describe('nauticflow-payments', () => {
     expect(headers['X-ToursFlow-Client-Key']).toBe(CLIENT_KEY);
     expect(JSON.parse(String(capturedInit.body))).toEqual({ paymentMethod: 'pix' });
     expect(result.paymentId).toBe('pay-1');
-    expect(result).toEqual({ paymentId: 'payment-1', status: 'pending', paymentMethod: 'pix', amountCents: 15000, currency: 'BRL' });
+    expect(result).toEqual({ paymentId: 'pay-1', status: 'pending', paymentMethod: 'pix', amountCents: 15000, currency: 'BRL' });
     expect(JSON.stringify(result)).not.toContain('segredo-de-teste-nao-real');
   });
 
@@ -230,50 +229,88 @@ describe('nauticflow-payments', () => {
       expect((error as PaymentApiError).message).not.toContain(upstreamSecretLookingMessage);
     }
   });
+  it('rejects a GET view for a different booking before returning payment or Pix', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ data: {
+      bookingId: IDEMPOTENCY_KEY, bookingStatus: 'pendente', holdExpiresAt: '2099-01-01T00:00:00Z',
+      quantity: 1, priceCents: 15000, totalCents: 15000,
+      payment: { status: 'pending', method: 'pix' },
+      pix: { payload: 'other-booking-pix', expirationDate: null },
+    } }, { status: 200 })));
+
+    await expect(getNauticFlowBookingStatus(BOOKING_ID, CLIENT_KEY)).rejects.toMatchObject({
+      status: 503,
+      code: 'PAYMENT_SERVICE_UNAVAILABLE',
+      message: getPaymentErrorMessage('PAYMENT_SERVICE_UNAVAILABLE'),
+    });
+  });
+
+  it.each(['cancelada', 'confirmada', 'unknown'])('strips Pix for booking status %s and preserves verification', async (bookingStatus) => {
+    const view = {
+      bookingId: BOOKING_ID, bookingStatus, holdExpiresAt: '2099-01-01T00:00:00Z',
+      quantity: 1, priceCents: 15000, totalCents: 15000, payment: { status: 'pending', method: 'pix' },
+    };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({
+      data: { ...view, pix: { payload: 'pix-do-get', expirationDate: null } },
+    }, { status: 200 })));
+    await expect(getNauticFlowBookingStatus(BOOKING_ID, CLIENT_KEY)).resolves.toStrictEqual(view);
+  });
+
+  it.each([
+    ['empty payload', { payload: '', expirationDate: null }, false],
+    ['invalid image', { payload: 'pix-do-get', encodedImage: 42, expirationDate: null }, false],
+    ['malformed expiry', { payload: 'pix-do-get', expirationDate: '2099-02-30T12:00:00Z' }, false],
+    ['missing expiry', { payload: 'pix-do-get' }, false],
+    ['expired expiry', { payload: 'pix-do-get', expirationDate: '2026-09-01T11:59:59Z' }, false],
+    ['null expiry', { payload: 'pix-do-get', encodedImage: 'image', expirationDate: null }, true],
+  ] as const)('preserves the booking view with %s', async (_case, pix, keepPix) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-01T12:00:00Z'));
+    const view = {
+      bookingId: BOOKING_ID, bookingStatus: 'pendente', holdExpiresAt: '2026-09-01T12:15:00Z',
+      quantity: 1, priceCents: 15000, totalCents: 15000, payment: { status: 'pending', method: 'pix' },
+    };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ data: { ...view, pix } }, { status: 200 })));
+    await expect(getNauticFlowBookingStatus(BOOKING_ID, CLIENT_KEY)).resolves.toStrictEqual(keepPix ? { ...view, pix } : view);
+  });
+
+  it('strips expired Pix even when the booking hold is live', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-01T12:00:00Z'));
+    const view: NauticFlowBookingPaymentView = {
+      bookingId: BOOKING_ID, bookingStatus: 'pendente', holdExpiresAt: '2026-09-01T12:15:00Z',
+      quantity: 1, priceCents: 15000, totalCents: 15000, payment: { status: 'pending', method: 'pix' },
+    };
+    const fetchSpy = vi.fn();
+    for (const expirationDate of ['2026-09-01T11:59:59Z', '2026-09-01T12:00:00Z', '2026-09-01T12:01:00Z', null]) {
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ data: { ...view, pix: { payload: 'pix-do-get', expirationDate } } }, { status: 200 }));
+    }
+    vi.stubGlobal('fetch', fetchSpy);
+
+    for (const expected of [undefined, undefined, '2026-09-01T12:01:00Z', null]) {
+      const result = await getNauticFlowBookingStatus(BOOKING_ID, CLIENT_KEY);
+      expect(result.pix?.expirationDate).toBe(expected);
+    }
+  });
+
+  it('returns GET Pix only for pending payments with a live hold', async () => {
+    vi.useFakeTimers();
+    const now = Date.parse('2026-09-01T12:00:00Z');
+    vi.setSystemTime(now);
+    const pix = { payload: 'pix-do-get', expirationDate: null };
+    const view: NauticFlowBookingPaymentView = {
+      bookingId: BOOKING_ID, bookingStatus: 'pendente', holdExpiresAt: '2026-09-01T12:15:00Z',
+      quantity: 1, priceCents: 15000, totalCents: 15000, payment: { status: 'pending', method: 'pix' },
+    };
+    const fetchSpy = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ data: { ...view, pix } }, { status: 200 }))
+      .mockResolvedValueOnce(jsonResponse({ data: { ...view, payment: null, pix } }, { status: 200 }))
+      .mockResolvedValueOnce(jsonResponse({ data: { ...view, payment: { status: 'failed', method: 'pix' }, pix } }, { status: 200 }))
+      .mockResolvedValueOnce(jsonResponse({ data: { ...view, holdExpiresAt: new Date(now).toISOString(), pix } }, { status: 200 }))
+      .mockResolvedValueOnce(jsonResponse({ data: { ...view, holdExpiresAt: '2099-02-30T12:00:00Z', pix } }, { status: 200 }));
+    vi.stubGlobal('fetch', fetchSpy);
+    await expect(getNauticFlowBookingStatus(BOOKING_ID, CLIENT_KEY)).resolves.toEqual({ ...view, pix });
+    for (let check = 0; check < 4; check++) {
+      expect((await getNauticFlowBookingStatus(BOOKING_ID, CLIENT_KEY)).pix).toBeUndefined();
+    }
+  });
 });
-
-describe('mergePaymentAttemptIntoView', () => {
-  const NOW = new Date('2026-09-01T12:00:00Z').getTime();
-  const attempt: NauticFlowPaymentAttempt = {
-    paymentId: 'pay-1',
-    status: 'pending',
-    paymentMethod: 'pix',
-    amountCents: 15000,
-    currency: 'BRL',
-    pix: { payload: 'pix-da-tentativa', expirationDate: '2026-09-01T12:15:00Z' },
-  };
-  const view: NauticFlowBookingPaymentView = {
-    bookingId: 'b-1',
-    bookingStatus: 'pendente',
-    holdExpiresAt: '2026-09-01T12:15:00Z',
-    quantity: 1,
-    priceCents: 15000,
-    totalCents: 15000,
-    payment: { status: 'pending', method: 'pix' },
-  };
-
-  it('status/valores vêm sempre do GET', () => {
-    const merged = mergePaymentAttemptIntoView({ ...attempt, status: 'pending' }, { ...view, payment: { status: 'paid', method: 'pix' } }, NOW);
-    expect(merged.payment?.status).toBe('paid');
-    expect(merged.totalCents).toBe(15000);
-  });
-
-  it('Pix do GET tem prioridade sobre o da tentativa', () => {
-    const merged = mergePaymentAttemptIntoView(attempt, { ...view, pix: { payload: 'pix-do-get', expirationDate: '2026-09-01T12:15:00Z' } }, NOW);
-    expect(merged.pix?.payload).toBe('pix-do-get');
-  });
-
-  it('GET sem QR, pending e hold válido: usa o Pix da tentativa', () => {
-    expect(mergePaymentAttemptIntoView(attempt, view, NOW).pix?.payload).toBe('pix-da-tentativa');
-  });
-
-  it('nunca reexibe o Pix da tentativa com hold vencido ou pagamento fora de pending', () => {
-    expect(mergePaymentAttemptIntoView(attempt, view, new Date('2026-09-01T12:16:00Z').getTime()).pix).toBeUndefined();
-    expect(mergePaymentAttemptIntoView(attempt, { ...view, payment: { status: 'failed', method: 'pix' } }, NOW).pix).toBeUndefined();
-  });
-
-  it('GET ainda sem payment: usa o status da tentativa', () => {
-    expect(mergePaymentAttemptIntoView(attempt, { ...view, payment: null }, NOW).payment).toEqual({ status: 'pending', method: 'pix' });
-  });
-});
-

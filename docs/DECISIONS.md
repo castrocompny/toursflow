@@ -429,6 +429,10 @@ antes deste ADR ser dado como concluído.
 
 ---
 
+**View de pagamento:** a resposta do POST do ToursFlow vem do GET
+autoritativo. Como o GET não identifica a tentativa, o Pix vem apenas
+do GET, com pagamento `pending` e hold válido. Ver [PAYMENTS.md](PAYMENTS.md).
+
 ## ADR-012 — Trava server-side da rota de pagamento (UI flag não é security boundary)
 
 **Contexto:** revisão de segurança pós-ADR-011 identificou que
@@ -890,9 +894,14 @@ reembolso; cancelamento pelo operador por clima/mar/segurança/operação →
 remarcação ou reembolso integral; reembolso pelo mesmo meio de
 pagamento). Exibida no `BookingReview` antes de "Confirmar reserva" e na
 página do passeio. Checkbox de aceite continua fora (decisão de produto).
-Snapshot `id`/`version` na reserva continua pendente
-(`CANCELLATION_POLICY_SNAPSHOT_PENDING`) — requisito antes do go-live
-público definitivo.
+A rota server-side do ToursFlow passou a enviar `marketplacePolicy`
+(incluindo `id`/`version`) conforme `RESERVAS-SERVER-TO-SERVER.md`;
+isso atualiza a parte de payload que não existia quando este ADR foi
+registrado. A persistência upstream continua pendente até a migration
+`0080_marketplace_policy_snapshot.sql` estar aplicada e verificada no
+ambiente-alvo (`CANCELLATION_POLICY_SNAPSHOT_PENDING`) — requisito antes
+do go-live público definitivo. O envio do payload não prova que o snapshot
+foi gravado no ambiente.
 
 ---
 
@@ -1015,7 +1024,7 @@ reconstrói:
 
 **Limpeza:**
 
-- `BOOKING_NOT_FOUND`: apaga a referência.
+- GET com HTTP 404 e `BOOKING_NOT_FOUND`: apaga a referência da reserva consultada.
 - Conteúdo inválido ou corrompido: apaga só essa chave.
 - "Fazer outra reserva" (no voucher): apaga a referência.
 - Fechar a aba: o `sessionStorage` some sozinho.
@@ -1083,7 +1092,7 @@ reconstrói:
 - **Agora:** registro `{ version: 3, bookings: { [bookingId]: entrada } }`.
   - Gravar, atualizar e remover sempre atingem uma única entrada;
     `tourSlug` é só o índice de busca da página.
-  - "Fazer outra reserva" e `BOOKING_NOT_FOUND` removem só aquele
+  - "Fazer outra reserva" e GET com HTTP 404 e `BOOKING_NOT_FOUND` removem só aquele
     `bookingId`.
   - A v2 é migrada para v3; v1 e versões desconhecidas são descartadas;
     entradas individuais inválidas saem, e as válidas ficam.
@@ -1104,7 +1113,7 @@ reconstrói:
     `BookingRecoveryFallback`. Se a aba tem uma reserva desse `slug`, ele
     monta o fluxo de recuperação sem catálogo (`departures=[]`, só GET);
     senão, mostra o 404 ou o erro público.
-  - "Fazer outra reserva" e `BOOKING_NOT_FOUND` voltam ao 404 ou erro
+  - "Fazer outra reserva" e GET com HTTP 404 e `BOOKING_NOT_FOUND` voltam ao 404 ou erro
     (`onRecoveryDismissed`), nunca a uma seleção vazia.
   - Os relacionados deixam de derrubar a página: em falha, a seção some.
   - Não houve rota nem endpoint novo; o GET é o mesmo, com os mesmos
@@ -1131,8 +1140,8 @@ reconstrói:
   - outra tentativa `pending` ou `paid` gera `PAYMENT_ALREADY_ACTIVE`;
   - uma key nova depois de `failed` é permitida.
 - **`isBookingPayable`** (`src/lib/booking-payability.ts`): reserva não
-  `cancelada`/`confirmada` e hold no futuro. Só decide se a UI **oferece**
-  "Gerar novo Pix"; o servidor continua sendo a autoridade.
+  `cancelada`/`confirmada` e hold no futuro. A UI verifica o prazo ao exibir "Gerar novo Pix", ao clicar e antes
+  do POST. O servidor continua sendo a autoridade.
 - **`failed` + reserva pagável:** "Gerar novo Pix" com key nova, como
   antes.
 - **`failed` + hold vencido ou cancelada:** a tela explica o estado e
@@ -1146,7 +1155,7 @@ reconstrói:
 |---|---|
 | `paid` | voucher |
 | tentativa ainda pendente | reconciliação (só "Verificar pagamento") |
-| sem pagamento | fase `closed` ("O prazo desta reserva expirou") + "Fazer outra reserva" |
+| `payment: null` com chave salva | verificação por GET, inclusive após a recusa de criação |
 | `failed` | sem retry |
 
   Depois dessa recusa, "Gerar novo Pix" não volta mais nesta tela, mesmo
@@ -1154,4 +1163,10 @@ reconstrói:
 - **"Fazer outra reserva"** remove só o `bookingId` atual e nunca aparece
   com pagamento pendente ou ambíguo. No fallback (passeio indisponível),
   volta ao 404 ou erro.
+
+- **Reload com chave salva:** `payment: null` em uma reserva vencida ou
+  cancelada mantém a verificação por GET. A leitura não comprova ausência
+  de cobrança e a tentativa só é resolvida pelo status de pagamento.
+- **Validação da consulta:** a view upstream precisa ter o mesmo
+  `bookingId` solicitado antes de uma rota devolver pagamento ou Pix.
 

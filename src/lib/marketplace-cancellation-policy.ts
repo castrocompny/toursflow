@@ -18,10 +18,21 @@
  * página do passeio. Nenhuma condição além das aprovadas — sem multa, sem
  * prazo de estorno específico.
  *
- * Versionada (`id`/`version`): toda mudança de texto vira uma nova
- * versão neste mesmo objeto, não uma reescrita ad-hoc espalhada pela UI.
- * A reserva ainda NÃO grava `id`/`version` (CANCELLATION_POLICY_SNAPSHOT_PENDING,
- * ADR-016).
+ * A mesma constante é enviada ao NauticFlow como `marketplacePolicy` em
+ * toda criação de reserva (contrato da API pública do NauticFlow, seção
+ * 12). O serviço upstream grava uma cópia imutável quando a migration
+ * `0080_marketplace_policy_snapshot.sql` está aplicada; a verificação no
+ * ambiente alvo é separada (ver `docs/RESERVAS-SERVER-TO-SERVER.md`). O
+ * payload é montado só no servidor (`/api/bookings` →
+ * `createNauticFlowBooking`), nunca a partir do corpo enviado pelo
+ * navegador. O módulo não é `server-only` porque o texto é público e a UI
+ * (`BookingReview`, página do passeio) exibe exatamente este objeto — uma
+ * única fonte para UI e payload.
+ *
+ * Versionada (`id`/`version`): toda mudança de texto exige `version` nova
+ * neste mesmo objeto, não uma reescrita ad-hoc espalhada pela UI. Mudar o
+ * texto e manter a versão faz um replay com a mesma Idempotency-Key
+ * responder `409 MARKETPLACE_POLICY_CONFLICT`.
  */
 export interface MarketplaceCancellationPolicy {
   /** Identificador estável da política — não muda entre versões. */
@@ -31,26 +42,6 @@ export interface MarketplaceCancellationPolicy {
   title: string;
   summary: string;
   /** Condições concretas, na ordem em que são exibidas. */
-import 'server-only';
-
-/**
- * Política de cancelamento/reembolso do MARKETPLACE, enviada ao NauticFlow
- * como `marketplacePolicy` em toda criação de reserva (contrato da API
- * pública do NauticFlow, seção 12). O NauticFlow grava uma cópia imutável
- * dela na reserva.
- *
- * Definida só no servidor: `createNauticFlowBooking` monta o campo a partir
- * desta constante e nunca a partir do corpo enviado pelo navegador.
- *
- * Versionada: toda mudança de texto exige `version` nova. Mudar o texto e
- * manter a versão faz um replay com a mesma Idempotency-Key responder
- * `409 MARKETPLACE_POLICY_CONFLICT`.
- */
-export interface MarketplaceCancellationPolicy {
-  id: string;
-  version: string;
-  title: string;
-  summary: string;
   terms: readonly string[];
 }
 

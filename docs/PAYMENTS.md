@@ -1,7 +1,7 @@
 # Pagamento (Pix) — contrato real, wiring completo, publicado atrás de feature flag
 
 Data: 2026-09-02
-Status: **contrato real confirmado e implementado ponta a ponta (tipos, rotas internas, client server-only, client do navegador, UI, testes) — código publicado em `main`/produção (`217c5bc`), gate server-side confirmado ao vivo contra `https://toursflow.com.br` (`422 PAYMENT_PROVIDER_NOT_ENABLED`, sem chamada upstream). Nenhuma chamada real ao NauticFlow foi feita a partir do ToursFlow.** O estado das flags financeiras do NauticFlow em Production (`MARKETPLACE_PAYMENTS_ENABLED`, `MARKETPLACE_PAYMENTS_MODE`, `MARKETPLACE_WITHDRAWAL_PAYOUT_ENABLED`) deve ser confirmado diretamente no ambiente antes de qualquer E2E financeiro — não deve ser assumido a partir desta documentação ou de sessões anteriores. O ToursFlow permanece protegido por `PAYMENTS_UI_ENABLED = false` independentemente desse estado. Fluxo transacional continua inatingível ao público.
+Status: **contrato real confirmado e implementado ponta a ponta (tipos, rotas internas, client server-only, client do navegador, UI, testes) — código publicado em `main`/produção (`217c5bc`), gate server-side confirmado ao vivo contra `https://toursflow.com.br` (`422 PAYMENT_PROVIDER_NOT_ENABLED`, sem chamada upstream). Nenhuma chamada real ao NauticFlow foi feita a partir do ToursFlow.** O estado das flags financeiras do NauticFlow em Production (`MARKETPLACE_PAYMENTS_ENABLED`, `MARKETPLACE_PAYMENTS_MODE`, `MARKETPLACE_WITHDRAWAL_PAYOUT_ENABLED`) deve ser confirmado diretamente no ambiente antes de qualquer E2E financeiro — não deve ser assumido a partir desta documentação ou de sessões anteriores. Em Production/main, as flags do ToursFlow permanecem `false` independentemente desse estado; apenas o Preview da branch explicitamente autorizada pode ativar a interface. Essa condição não confirma isolamento, proteção de acesso ou uso de credenciais de homologação no Preview, nem autoriza testes financeiros reais. Production/main permanecem fail-closed; qualquer validação financeira exige ambiente isolado e autorização separada.
 
 ## Contrato real do NauticFlow
 
@@ -35,8 +35,10 @@ X-ToursFlow-Client-Key: <HMAC-SHA256 do IP, calculado server-side>
 Somente leitura, sem `Idempotency-Key`. Devolve a "view" da reserva:
 `bookingId`, `bookingStatus`, `holdExpiresAt`, `quantity`, `priceCents`,
 `totalCents`, `payment: { status, method }` e `pix: { payload,
-encodedImage?, expirationDate }` só enquanto o pagamento está pending E o
-hold ainda vale.
+encodedImage?, expirationDate }` só enquanto o pagamento está `pending`,
+o hold ainda vale e a expiração do Pix, se informada, ainda está no futuro. O ToursFlow rejeita uma resposta com `bookingId` diferente
+do solicitado com `503 PAYMENT_SERVICE_UNAVAILABLE`, tanto na consulta
+local quanto na leitura que segue a criação.
 
 **Correção (30/09/2026, conferido no código do NauticFlow Production
 `ede8fb0`):** o POST **não** devolve a mesma view — devolve a tentativa
@@ -45,10 +47,14 @@ hold ainda vale.
 (ausente → sempre "pending", inclusive num replay já `paid`) e
 `totalCents` (ausente → preço inválido até o 1º polling). Agora a rota
 POST do ToursFlow faz o POST e, em seguida, o GET, e devolve a view
-normalizada (`mergePaymentAttemptIntoView` em
-`src/lib/nauticflow-payments.ts`): status/valores sempre do GET; Pix da
-tentativa só como fallback com pagamento pending e hold válido pelo
-relógio do servidor.
+do GET, que não identifica a tentativa de pagamento. O Pix retornado pelo
+POST nunca é combinado com essa view. O Pix do GET só é repassado enquanto
+o pagamento estiver `pending` e tanto o hold quanto a expiração do Pix
+(quando informada) ainda valerem pelo relógio do servidor.
+
+A interface esconde o código no primeiro prazo a vencer entre o Pix e o
+hold, independentemente do polling. Com `expirationDate: null`, vale o
+prazo do hold.
 
 ### Semântica de nova tentativa (contrato NauticFlow `ede8fb0`)
 
@@ -121,8 +127,17 @@ anterior, só a forma de sinalizar erro mudou — testado (`client-ip.test.ts`).
 
 ## Feature flag — e por que ela sozinha NUNCA foi suficiente
 
-`PAYMENTS_UI_ENABLED` (`src/lib/feature-flags.ts`) continua `false` —
-constante literal, não lê env var. Enquanto isso:
+`BOOKING_CHECKOUT_ENABLED` e `PAYMENTS_UI_ENABLED` (`src/lib/feature-flags.ts`)
+só ficam `true` em build Preview da Vercel para a branch
+`frontend/mobile-booking-ux`. A condição é derivada das variáveis de sistema
+`VERCEL_ENV=preview` e `VERCEL_GIT_COMMIT_REF=frontend/mobile-booking-ux`,
+congeladas por `next.config.mjs`; não existe env var própria que possa ligar
+o fluxo. Production (inclusive `main`), outros Previews, build local e testes
+sem esses valores exatos falham fechados (`false`).
+
+O Preview autorizado ativa a flag neste build, mas isso não é autorização para usar o checkout. Antes de qualquer uso, confirme que a migration `0080_marketplace_policy_snapshot.sql` foi aplicada e verificada no NauticFlow, que o deployment está isolado e que as credenciais/integrações são de homologação. A flag não converte chamadas de rede em mocks nem prova isolamento ou credenciais sandbox. Até essas confirmações e autorização separada, não use o fluxo de reserva/Pix em Preview; os testes desta worktree usam somente rede mockada.
+
+Fora desse Preview, em especial em Production/main, aplica-se o comportamento bloqueado:
 
 - `BookingConfirmation` não recebe `onPayWithPix` — mostra só o aviso de
   que pagamento vem depois.
@@ -166,14 +181,16 @@ decisão deliberada (não existe status de pagamento legítimo para
 consultar com a flag off; reduz superfície de leitura sem custo real).
 Ver ADR-012 para a análise completa.
 
-Ligar a flag exige: `MARKETPLACE_PAYMENTS_ENABLED` ligada em produção no
-NauticFlow **e** revisão explícita autorizando a mudança de flag — as
-duas, não uma ou outra.
+Ativar o fluxo em Production exige: `MARKETPLACE_PAYMENTS_ENABLED` ligada
+em produção no NauticFlow **e** revisão explícita autorizando a mudança de
+código/flag — as duas, não uma ou outra. A condição de Preview acima não
+altera nem habilita Production.
 
 **Camada abaixo, também travada (ADR-013):** `BOOKING_CHECKOUT_ENABLED`
 (mesmo arquivo, mesmo padrão) controla se existe reserva/hold público —
 logicamente anterior a esta flag, já que não há pagamento sem uma reserva
-primeiro. Também `false` hoje, com o mesmo tipo de trava server-side em
+primeiro. Usa a mesma condição restrita ao Preview autorizado e permanece
+`false` em Production/main, local e outros Previews, com trava server-side em
 `POST /api/bookings` (`throwIfBookingCheckoutDisabled()`). Detalhe:
 [RESERVAS-SERVER-TO-SERVER.md](RESERVAS-SERVER-TO-SERVER.md),
 [SECURITY.md](SECURITY.md#16-rota-de-reserva-também-falha-fechada-server-side--booking_checkout_enabled-adr-013).
@@ -198,12 +215,24 @@ Recuperação de falha na criação do Pix (`PixPayment`, 30/09/2026): o
 ambíguo/transitório (`NETWORK_ERROR`, `PAYMENT_SERVICE_UNAVAILABLE`,
 `INTERNAL_ERROR`, `PAYMENT_PROVIDER_ERROR`, `RATE_LIMITED`,
 `CLIENT_IP_UNAVAILABLE`, `INVALID_CLIENT_KEY`, `UNAUTHORIZED`) →
-"Tentar gerar Pix novamente" com a **mesma** key. `PAYMENT_ALREADY_ACTIVE`
-/ `HOLD_EXPIRED` / `BOOKING_NOT_PENDING` / `BOOKING_NOT_FOUND` → só
-"Verificar pagamento" (GET), que reaproveita um Pix ativo ou revela
-`paid`. Demais códigos → só a mensagem. `failed` confirmado pelo
-servidor → "Gerar novo Pix" com key **nova** (`BookingSelector` remonta
-o `PixPayment` com `key={paymentIdempotencyKey}`).
+"Verificar pagamento" (GET) ou, em uma ação separada, "Tentar gerar Pix
+novamente" com a **mesma** key. `PAYMENT_ALREADY_ACTIVE`,
+`HOLD_EXPIRED`, `BOOKING_NOT_PENDING`, `BOOKING_NOT_FOUND` no POST e
+`PAYMENT_IDEMPOTENCY_CONFLICT` mantêm a verificação por GET. Um GET com
+HTTP 404 e `BOOKING_NOT_FOUND` encerra a recuperação e remove a referência
+daquela reserva. Após conflito de idempotência, a tela mantém o replay
+da mesma key bloqueado mesmo se a consulta voltar a indicar pagamento
+pendente sem Pix. Demais códigos exibem a mensagem de erro. Com `failed`
+confirmado e reserva ainda pagável, "Gerar novo Pix" usa uma key **nova**
+(`BookingSelector` remonta o `PixPayment` com `key={paymentIdempotencyKey}`).
+Se a key inicial ou sua rotação não puder ser salva e conferida, a tela
+mantém a verificação manual por GET.
+
+A view de pagamento só inclui Pix para uma reserva `pendente` com hold
+válido no futuro e pagamento `pending`. O Pix precisa ter payload não
+vazio, imagem opcional em formato string e expiração futura válida ou
+`null`. A remoção do Pix preserva os dados de reserva e pagamento para
+verificação.
 
 ## Recuperação depois de reload (ADR-018)
 
@@ -219,17 +248,29 @@ app do banco).
 
 | Resposta do GET | O que a UI mostra |
 |---|---|
-| `paid` | voucher |
-| sem pagamento | confirmação |
-| `pending`, `failed` ou estorno | a tentativa existente, com `PixPayment` em `initialView` |
+| `paid` | Voucher pelo registro de recuperação ou confirmação “Pix recebido” pelo marcador de rota, com a saída “Fazer outra reserva”. |
+| `pending` com Pix utilizável | Exibe o código Pix e acompanha o pagamento por GET. |
+| `pending` sem Pix utilizável | Mantém a recuperação por GET. Com chave salva e reserva apta a pagamento, pode oferecer replay explícito com a mesma chave. |
+| `failed` | “Gerar novo Pix” com chave nova enquanto a reserva aceita pagamento. Com hold inutilizável ou reserva encerrada, oferece “Fazer outra reserva”. |
+| `refunded` ou `partially_refunded` | Exibe o estado do estorno e oferece “Fazer outra reserva”. |
+| `payment: null` com chave salva | Mantém a tentativa em verificação por GET mesmo com hold inutilizável ou reserva encerrada. O replay explícito usa a mesma chave enquanto a reserva aceita pagamento. |
+| `payment: null` sem chave salva, com reserva ainda apta a pagamento | Volta à confirmação da reserva. |
+| `payment: null` sem chave salva, com reserva cancelada ou hold vencido | Oferece “Fazer outra reserva”. |
 
-- **Retry:** usa a key salva, então é replay da mesma tentativa. "Gerar
-  novo Pix" depois de `failed` usa key nova.
+- **Retry explícito:** usa a chave salva, inclusive quando o marcador
+  por rota é o único registro de recuperação. "Gerar novo Pix" depois
+  de `failed` exige status `pendente` e hold válido no clique e antes de solicitar o Pix.
+  A nova chave é gravada e relida do storage antes do POST. Se a gravação
+  falhar, a tela mantém a chave anterior e oferece “Verificar pagamento”.
 - **Erro de rede:** a referência é mantida e aparece "Verificar
   novamente".
-- **`BOOKING_NOT_FOUND`:** a referência é limpa.
-- **Depois de pago:** a referência continua, para mostrar o voucher num
-  novo reload. Sai em "Fazer outra reserva" ou ao fechar a aba.
+- **GET com HTTP 404 e `BOOKING_NOT_FOUND`:** encerra a recuperação, remove a
+  referência dessa reserva do registro, quando presente, e limpa o marcador
+  da rota atual se ele aponta para o mesmo `bookingId`. A regra vale para
+  tentativas novas e recuperadas. Com outro HTTP status, a referência e a
+  verificação por GET continuam disponíveis.
+- **Depois de pago:** o registro permite reabrir o voucher. Na recuperação
+  só por marcador, “Fazer outra reserva” limpa o marcador correspondente.
 
 **Atualização (v2).** A recuperação não depende mais do catálogo de
 venda.
@@ -237,8 +278,12 @@ venda.
 - **Escopo:** é definido por `tourSlug`, e o storage guarda `departsAt`
   para exibir a data. Com catálogo vazio ou saída esgotada, o voucher e o
   Pix continuam recuperáveis.
-- **Reserva sem pagamento, hold vencido ou cancelada:** a tela mostra
-  "Esta reserva expirou." com "Fazer outra reserva".
+- **GET com `payment: null` e hold vencido ou reserva cancelada:** com
+  chave de pagamento salva, a tela mantém a reconciliação por GET, com
+  "Verificar pagamento" disponível enquanto o resultado estiver incerto.
+  Isso vale também após replay explícito, verificação manual ou recusa
+  da criação por `HOLD_EXPIRED` / `BOOKING_NOT_PENDING`. A ausência de
+  uma tentativa nesta leitura não comprova ausência de cobrança.
 - **Com tentativa `pending`:** a reconciliação continua, mesmo com o
   prazo local vencido.
 
@@ -263,6 +308,13 @@ venda.
   replay com a **mesma** key salva, só no clique. Nunca há POST
   automático no reload.
 
+- **Recuperação legada por rota (sem `tourSlug`):** o reload começa por GET.
+  Com hold válido, se ainda não há pagamento ou se ele está pendente sem
+  código, "Recuperar
+  Pix" reutiliza a chave salva em um clique explícito. Com `failed` e hold
+  válido, "Gerar novo Pix" só envia o POST depois de gravar e reler a nova
+  chave no marcador da mesma reserva.
+
 **Estados finais (07/10/2026).** "Gerar novo Pix" só aparece se a reserva
 ainda aceita pagamento (`isBookingPayable`: não `cancelada`/`confirmada`
 e hold no futuro).
@@ -271,13 +323,9 @@ e hold no futuro).
   `partially_refunded`:** mostram o estado e "Fazer outra reserva", que
   remove só o `bookingId` atual.
 - **`HOLD_EXPIRED` / `BOOKING_NOT_PENDING` ao criar o Pix:** um GET
-  decide:
-
-| Resultado do GET | O que a UI mostra |
-|---|---|
-| `paid` | voucher |
-| pendente | só "Verificar pagamento" |
-| encerrada | saída ("Fazer outra reserva") |
+  decide o estado da tentativa e quais ações da tabela acima se aplicam.
+  Se o pagamento estiver pendente e sem Pix utilizável após a recusa,
+  a ação disponível é “Verificar pagamento”.
 
 - **Pagamento pendente:** nunca ganha saída.
 
@@ -321,8 +369,13 @@ a política aprovada `MARKETPLACE_CANCELLATION_POLICY`
 6. Reembolsos aprovados são processados pelo mesmo meio de pagamento da
    reserva, respeitando o prazo operacional desse meio.
 
-Sem checkbox de aceite (ADR-016). A reserva ainda **não** grava
-`id`/`version` da política — `CANCELLATION_POLICY_SNAPSHOT_PENDING`.
+Sem checkbox de aceite (ADR-016). A rota server-side do ToursFlow envia
+`marketplacePolicy` com `id`/`version` ao NauticFlow conforme o contrato
+§12 (ver `RESERVAS-SERVER-TO-SERVER.md`). A persistência do snapshot no
+NauticFlow depende da migration `0080_marketplace_policy_snapshot.sql`
+estar aplicada e verificada no ambiente alvo; essa confirmação permanece
+pendente (`CANCELLATION_POLICY_SNAPSHOT_PENDING`). Não confundir o payload
+enviado com uma gravação confirmada.
 
 `TOURSFLOW_AUTH=VALIDATED` em 02/10/2026 (sonda com departure
 inexistente: `404 DEPARTURE_NOT_FOUND`). E2E financeiro ainda não
@@ -371,7 +424,11 @@ executado.
 ## PLANEJADO / NÃO IMPLEMENTADO
 
 - Qualquer chamada real ao endpoint de pagamento (nenhuma foi feita).
-- `PAYMENTS_UI_ENABLED = true` em qualquer ambiente.
+- `PAYMENTS_UI_ENABLED = true` em Production/main, build local ou qualquer
+  Preview fora de `frontend/mobile-booking-ux` continua bloqueado. O Preview
+  dessa branch é a única exceção técnica; não use o checkout nele até a
+  migration 0080 estar aplicada/verificada, o isolamento confirmado e haver
+  autorização separada.
 - Cartão, split visível ao ToursFlow, webhook (o ToursFlow nunca recebe
   webhook do Asaas — isso é responsabilidade do NauticFlow), voucher
   operacional real do NauticFlow (formato/entrega ainda não definidos —

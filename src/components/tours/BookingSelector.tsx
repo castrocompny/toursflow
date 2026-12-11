@@ -1,7 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useRouter } from 'next/navigation';
 import { ChevronLeft, ChevronRight, Clock, Minus, Plus, Users } from 'lucide-react';
 import type { Departure } from '@/types';
@@ -36,11 +35,12 @@ import { buildBookingPayload, submitBooking } from '@/lib/booking-submission';
 import type { ClientBookingErrorCode } from '@/lib/booking-error-messages';
 import { BOOKING_CHECKOUT_ENABLED, PAYMENTS_UI_ENABLED } from '@/lib/feature-flags';
 import { isHoldExpired } from '@/lib/hold-countdown';
-import { PaymentClientError, ToursFlowPaymentClient } from '@/lib/payment-client';
+import { isBookingNotFound, ToursFlowPaymentClient } from '@/lib/payment-client';
 import {
   findBookingRecovery,
   listCompletedBookings,
   markBookingCompleted,
+  readBookingRecoveries,
   removeBookingRecovery,
   saveBookingRecovery,
   type BookingRecoveryState,
@@ -49,6 +49,8 @@ import type { NauticFlowBookingPaymentView } from '@/types/payment';
 import { CustomerForm } from './CustomerForm';
 import { BookingReview, type ReviewCancellationPolicy } from './BookingReview';
 import { BookingConfirmation, type BookingConfirmationData } from './BookingConfirmation';
+import { isBookingPayable } from '@/lib/booking-payability';
+import { attemptStorageKey, parseAttempt, readRoutePixAttempt } from '@/lib/pix-attempt-marker';
 import { PixPayment } from './PixPayment';
 import { PixRecovery } from './PixRecovery';
 import { BookingVoucher } from './BookingVoucher';
@@ -130,11 +132,6 @@ function useDateWindowSize(): number {
 const paymentClient = new ToursFlowPaymentClient();
 const CAN_RECOVER_PIX = BOOKING_CHECKOUT_ENABLED && PAYMENTS_UI_ENABLED;
 const STORAGE_UNAVAILABLE = Symbol('storage unavailable');
-const UUID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-
-function attemptStorageKey() {
-  return `toursflow:pix-attempt:v1:${window.location.pathname}`;
-}
 
 function readAttemptSnapshot() {
   if (!CAN_RECOVER_PIX) return null;
@@ -145,19 +142,61 @@ function readAttemptSnapshot() {
   }
 }
 
-// This component owns the only writer in the tab. Its click updates React state.
-const subscribeToAttempt = () => () => {};
+const ATTEMPT_REMOVED_EVENT = 'toursflow:pix-attempt-removed';
+
+function subscribeToAttempt(onChange: () => void) {
+  window.addEventListener(ATTEMPT_REMOVED_EVENT, onChange);
+  return () => window.removeEventListener(ATTEMPT_REMOVED_EVENT, onChange);
+}
+
+function clearCurrentRouteAttempt(bookingId: string) {
+  if (!CAN_RECOVER_PIX) return;
+  try {
+    const storageKey = attemptStorageKey();
+    const attempt = parseAttempt(window.sessionStorage.getItem(storageKey) ?? '');
+    if (attempt?.bookingId === bookingId) window.sessionStorage.removeItem(storageKey);
+  } catch {
+    // Mantém a recuperação bloqueada se o storage não estiver acessível.
+  }
+}
 const serverAttemptSnapshot = () => CAN_RECOVER_PIX ? undefined : null;
 
-function parseAttempt(raw: string): { bookingId: string; idempotencyKey: string } | null {
+function rotateStoredAttempt(bookingId: string, previousKey: string): string | null {
+  let storage: Storage;
+  let storageKey = '';
+  let previousValue: string | null = null;
+  let replacement: string | null = null;
+  let attemptedWrite = false;
+
   try {
-    const data = JSON.parse(raw);
-    if (typeof data?.bookingId !== 'string' || !UUID_PATTERN.test(data.bookingId)
-      || typeof data.idempotencyKey !== 'string' || !UUID_PATTERN.test(data.idempotencyKey)) return null;
-    return { bookingId: data.bookingId, idempotencyKey: data.idempotencyKey };
+    storage = window.sessionStorage;
+    storageKey = attemptStorageKey();
+    previousValue = storage.getItem(storageKey);
+    const current = parseAttempt(previousValue ?? '');
+    if (current?.bookingId !== bookingId || current.idempotencyKey !== previousKey || previousValue === null) return null;
+
+    const idempotencyKey = createIdempotencyKey();
+    replacement = JSON.stringify({ bookingId, idempotencyKey });
+    attemptedWrite = true;
+    storage.setItem(storageKey, replacement);
+    if (storage.getItem(storageKey) === replacement) return idempotencyKey;
   } catch {
-    return null;
+    // A write/read-back failure must never authorize the payment POST.
   }
+
+  if (attemptedWrite && previousValue !== null && replacement !== null) {
+    try {
+      const observedValue = storage!.getItem(storageKey);
+      const observedAttempt = parseAttempt(observedValue ?? '');
+      // Restore best-effort unless storage now belongs to a different booking.
+      if (observedValue === null || observedValue === replacement || !observedAttempt || observedAttempt.bookingId === bookingId) {
+        storage!.setItem(storageKey, previousValue);
+      }
+    } catch {
+      // Recovery remains GET-only if the old marker cannot be restored.
+    }
+  }
+  return null;
 }
 
 interface BookingSelectorProps {
@@ -271,14 +310,8 @@ export function BookingSelector({
   boardingPointReference,
   tourSlug,
   onRecoveryDismissed,
+  cancellationPolicy,
 }: BookingSelectorProps) {
- * memória — nunca em localStorage/sessionStorage/URL — para sobreviver à
- * navegação entre steps sem se perder. Depois de um sucesso, só o
- * subconjunto seguro da resposta (`BookingConfirmationData`) é guardado —
- * nunca a resposta bruta inteira. Antes do primeiro Pix, apenas o ID da
- * reserva e a chave de pagamento ficam na sessão da aba para consulta após reload.
- */
-export function BookingSelector({ departures, cancellationPolicy }: BookingSelectorProps) {
   const router = useRouter();
   const dateWindowSize = useDateWindowSize();
   const sorted = useMemo(() => sortDeparturesByDate(departures), [departures]);
@@ -395,8 +428,12 @@ export function BookingSelector({ departures, cancellationPolicy }: BookingSelec
     // registro para as páginas deles (v3, uma entrada por bookingId).
     const saved = findBookingRecovery(tourSlug);
     if (!saved) return;
-    setRecoveryState(saved);
-    void recoverBooking(saved);
+    const marker = CAN_RECOVER_PIX && !saved.paymentIdempotencyKey ? readRoutePixAttempt() : null;
+    const recovery = marker?.bookingId === saved.bookingId
+      ? { ...saved, paymentIdempotencyKey: marker.idempotencyKey }
+      : saved;
+    setRecoveryState(recovery);
+    void recoverBooking(recovery);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -409,9 +446,10 @@ export function BookingSelector({ departures, cancellationPolicy }: BookingSelec
       const view = await paymentClient.getBookingPaymentStatus(saved.bookingId);
       applyRecoveredView(view, saved);
     } catch (error) {
-      if (error instanceof PaymentClientError && error.code === 'BOOKING_NOT_FOUND') {
+      if (isBookingNotFound(error)) {
         // Reserva não existe mais (ou nunca foi do marketplace): nada a
         // recuperar — limpa só a referência e volta ao fluxo normal.
+        clearCurrentRouteAttempt(saved.bookingId);
         removeBookingRecovery(saved.bookingId);
         setCompletedBookings(tourSlug ? listCompletedBookings(tourSlug) : []);
         setRecoveryState(null);
@@ -429,6 +467,11 @@ export function BookingSelector({ departures, cancellationPolicy }: BookingSelec
   }
   const [pixStorageError, setPixStorageError] = useState(false);
   const storedAttempt = useSyncExternalStore(subscribeToAttempt, readAttemptSnapshot, serverAttemptSnapshot);
+  const dismissMarkerRecovery = useCallback((bookingId: string) => {
+    clearCurrentRouteAttempt(bookingId);
+    window.dispatchEvent(new Event(ATTEMPT_REMOVED_EVENT));
+    if (readAttemptSnapshot() === null) onRecoveryDismissed?.();
+  }, [onRecoveryDismissed]);
 
   function applyRecoveredView(view: NauticFlowBookingPaymentView, saved: BookingRecoveryState) {
     // A key salva volta ANTES de olhar o pagamento: ela representa uma
@@ -492,11 +535,13 @@ export function BookingSelector({ departures, cancellationPolicy }: BookingSelec
     // pagável, estornada) sai do registro.
     const currentBookingId = bookingResult?.bookingId ?? recoveryState?.bookingId;
     if (currentBookingId) {
+      clearCurrentRouteAttempt(currentBookingId);
       if (step === 'voucher') markBookingCompleted(currentBookingId);
       else removeBookingRecovery(currentBookingId);
     }
     if (tourSlug) setCompletedBookings(listCompletedBookings(tourSlug));
     setRecoveryState(null);
+    setPixStorageError(false);
     setBookingResult(null);
     setPaymentResult(null);
     setPaymentIdempotencyKey(null);
@@ -717,17 +762,25 @@ export function BookingSelector({ departures, cancellationPolicy }: BookingSelec
       </section>
     ) : null;
 
-  if (departures.length === 0 && step === 'selection') {
   if (step === 'selection') {
     if (storedAttempt === undefined) return <p role="status">Verificando se há uma tentativa anterior…</p>;
-    if (storedAttempt !== null) {
+    if (storedAttempt !== null && (!tourSlug || !findBookingRecovery(tourSlug))) {
       const attempt = typeof storedAttempt === 'string' ? parseAttempt(storedAttempt) : null;
       if (!attempt) return <p role="alert">Não foi possível recuperar a tentativa nesta aba. Fale com o suporte antes de iniciar outra compra.</p>;
-      return <PixRecovery key={attempt.bookingId} bookingId={attempt.bookingId} paymentClient={paymentClient} />;
+      return (
+        <PixRecovery
+          key={attempt.bookingId}
+          bookingId={attempt.bookingId}
+          paymentClient={paymentClient}
+          savedKey={attempt.idempotencyKey}
+          rotateKey={rotateStoredAttempt}
+          onDismiss={dismissMarkerRecovery}
+        />
+      );
     }
   }
 
-  if (departures.length === 0) {
+  if (departures.length === 0 && step === 'selection') {
     return (
       <div className="space-y-4">
         {completedBookingsList}
@@ -770,9 +823,7 @@ export function BookingSelector({ departures, cancellationPolicy }: BookingSelec
     );
   }
 
-  if (step === 'confirmation' && bookedDeparture && bookingResult) {
-  if (step === 'confirmation' && selectedDeparture && bookingResult) {
-    if (pixStorageError) return <p role="alert">Não foi possível guardar a tentativa. Nenhum Pix foi solicitado nesta ação. Fale com o suporte sobre esta reserva.</p>;
+  if (step === 'confirmation' && !pixStorageError && bookedDeparture && bookingResult) {
     return (
       <BookingConfirmation
         departure={bookedDeparture}
@@ -781,6 +832,10 @@ export function BookingSelector({ departures, cancellationPolicy }: BookingSelec
         onPayWithPix={
           CAN_RECOVER_PIX
             ? () => {
+                if (!isBookingPayable({ bookingStatus: bookingResult.status, holdExpiresAt: bookingResult.holdExpiresAt })) {
+                  setStep('recovery-expired');
+                  return;
+                }
                 // Uma key nova por tentativa de pagamento — gerada uma
                 // única vez ao entrar no step, nunca a cada re-render
                 // (resolvePaymentIdempotencyKey só gera quando current é null).
@@ -788,19 +843,32 @@ export function BookingSelector({ departures, cancellationPolicy }: BookingSelec
                 // reaproveita a mesma tentativa, nunca abre outra.
                 const key = resolvePaymentIdempotencyKey(paymentIdempotencyKey);
                 setPaymentIdempotencyKey(key);
-                persistRecovery(bookingResult.bookingId, bookedDeparture.departsAt, key);
-                try {
-                  const key = attemptStorageKey();
-                  if (window.sessionStorage.getItem(key) !== null) {
-                    setStep('selection');
+                if (tourSlug) {
+                  // A referência principal precisa conter a key antes do POST;
+                  // falha de storage bloqueia a cobrança para evitar replay com
+                  // uma key nova depois de reload.
+                  persistRecovery(bookingResult.bookingId, bookedDeparture.departsAt, key);
+                  const saved = findBookingRecovery(tourSlug);
+                  if (saved?.bookingId !== bookingResult.bookingId || saved.paymentIdempotencyKey !== key) {
+                    setPixStorageError(true);
                     return;
                   }
-                  const idempotencyKey = resolvePaymentIdempotencyKey(paymentIdempotencyKey);
-                  window.sessionStorage.setItem(key, JSON.stringify({ bookingId: bookingResult.bookingId, idempotencyKey }));
-                  setPaymentIdempotencyKey(idempotencyKey);
-                } catch {
-                  setPixStorageError(true);
-                  return;
+                } else {
+                  // Compatibilidade para usos sem `tourSlug`: o marcador legado
+                  // por rota é o único caminho de recuperação disponível.
+                  try {
+                    const storageKey = attemptStorageKey();
+                    if (window.sessionStorage.getItem(storageKey) !== null) {
+                      setStep('selection');
+                      return;
+                    }
+                    window.sessionStorage.setItem(storageKey, JSON.stringify({ bookingId: bookingResult.bookingId, idempotencyKey: key }));
+                    const stored = parseAttempt(window.sessionStorage.getItem(storageKey) ?? '');
+                    if (stored?.bookingId !== bookingResult.bookingId || stored.idempotencyKey !== key) throw new Error('attempt not persisted');
+                  } catch {
+                    setPixStorageError(true);
+                    return;
+                  }
                 }
                 setStep('payment-pix');
               }
@@ -810,7 +878,7 @@ export function BookingSelector({ departures, cancellationPolicy }: BookingSelec
     );
   }
 
-  if (step === 'payment-pix' && bookingResult && paymentIdempotencyKey) {
+  if ((step === 'payment-pix' || (step === 'confirmation' && pixStorageError)) && bookingResult && paymentIdempotencyKey) {
     return (
       <PixPayment
         // Key nova = tentativa nova: remonta o componente do zero (fase,
@@ -822,15 +890,46 @@ export function BookingSelector({ departures, cancellationPolicy }: BookingSelec
         paymentClient={paymentClient}
         // Só depois de `failed` confirmado pelo servidor — mesmo booking,
         // Idempotency-Key NOVA (contrato do NauticFlow para retry legítimo).
-        onNewAttempt={() => {
+        onNewAttempt={pixStorageError ? undefined : (view) => {
+          if (!isBookingPayable(view)) return;
           const key = createIdempotencyKey();
+          if (tourSlug) {
+            if (bookedDeparture) persistRecovery(bookingResult.bookingId, bookedDeparture.departsAt, key);
+            const persisted = readBookingRecoveries().some(
+              (saved) => saved.tourSlug === tourSlug && saved.bookingId === bookingResult.bookingId && saved.paymentIdempotencyKey === key,
+            );
+            if (!persisted) {
+              setPixStorageError(true);
+              return;
+            }
+          } else {
+            try {
+              const storageKey = attemptStorageKey();
+              const current = window.sessionStorage.getItem(storageKey);
+              if (current !== null && parseAttempt(current)?.bookingId !== bookingResult.bookingId) {
+                throw new Error('attempt marker belongs to another booking or is invalid');
+              }
+
+              window.sessionStorage.setItem(storageKey, JSON.stringify({ bookingId: bookingResult.bookingId, idempotencyKey: key }));
+              const stored = parseAttempt(window.sessionStorage.getItem(storageKey) ?? '');
+              if (stored?.bookingId !== bookingResult.bookingId || stored.idempotencyKey !== key) {
+                throw new Error('attempt not persisted');
+              }
+            } catch {
+              setPixStorageError(true);
+              return;
+            }
+          }
+          setBookingResult({ ...bookingResult, status: view.bookingStatus, holdExpiresAt: view.holdExpiresAt });
           setRecoveredView(null);
           setRecoveredKeyIsOriginal(true);
           setPaymentIdempotencyKey(key);
-          if (bookedDeparture) persistRecovery(bookingResult.bookingId, bookedDeparture.departsAt, key);
         }}
         initialView={recoveredView ?? undefined}
         canReplayCreate={recoveredView ? recoveredKeyIsOriginal : true}
+        initialStorageError={step === 'confirmation'}
+        rotationStorageError={pixStorageError}
+        onBookingNotFound={handleStartNewBooking}
         onStartNewBooking={handleStartNewBooking}
         onPaid={(data) => {
           // A referência de recuperação continua salva: um reload depois do

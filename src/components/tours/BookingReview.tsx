@@ -7,9 +7,10 @@ import { formatDepartureDateTime, formatPrice, priceTypeLabel } from '@/lib/form
 import { MARKETPLACE_CANCELLATION_POLICY } from '@/lib/marketplace-cancellation-policy';
 
 /**
- * Política de cancelamento exibida antes de confirmar: só os dados (resumo e
- * termos), lidos no servidor pela página do passeio — este componente cliente
- * nunca importa o módulo `server-only` da política.
+ * Política de cancelamento entregue pela página do passeio (só resumo e
+ * termos, derivados de `MARKETPLACE_CANCELLATION_POLICY`). Usada pelo
+ * `BookingReview` apenas como sinal de exibição — o texto exibido vem sempre
+ * da constante central, a mesma enviada ao NauticFlow.
  */
 export interface ReviewCancellationPolicy {
   summary: string;
@@ -62,6 +63,11 @@ export function BookingReview({
   cancellationPolicy,
 }: BookingReviewProps) {
   const { date, time } = formatDepartureDateTime(departure.departsAt);
+  // O conteúdo vem sempre de `MARKETPLACE_CANCELLATION_POLICY` — a mesma
+  // constante enviada ao NauticFlow como `marketplacePolicy`. A prop
+  // `cancellationPolicy` (montada pela página a partir dessa constante) só
+  // sinaliza que a página habilitou a política; nunca é uma segunda fonte.
+  const showPolicy = Boolean(onConfirm || confirmationBlocked || cancellationPolicy);
 
   return (
     <div className="rounded-card border border-ink/10 bg-white p-6">
@@ -121,18 +127,6 @@ export function BookingReview({
         Valor estimado. O preço final é sempre confirmado pelo operador no momento da reserva.
       </p>
 
-      {cancellationPolicy ? (
-        <div className="mt-4 rounded-2xl bg-sand p-4 text-sm">
-          <p className="font-semibold">Política de cancelamento</p>
-          <p className="mt-2 text-ink-muted">{cancellationPolicy.summary}</p>
-          <ul className="mt-2 list-disc space-y-1 pl-5 text-ink-muted">
-            {cancellationPolicy.terms.map((term) => (
-              <li key={term}>{term}</li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
-
       {errorMessage ? (
         <p role="alert" className="mt-4 rounded-2xl bg-red-50 px-4 py-3 text-sm text-red-700">
           {errorMessage}
@@ -151,10 +145,14 @@ export function BookingReview({
       {/* Política de cancelamento do MARKETPLACE (ADR-016), sempre antes do
           botão "Confirmar reserva", com as condições concretas visíveis — vem
           só de `MARKETPLACE_CANCELLATION_POLICY`, nunca de
-          `tour.cancellationPolicy` do operador. Só exibição: nenhum checkbox de
-          aceite (decisão de produto pendente, ADR-016); `id`/`version` ainda
-          não são gravados na reserva (CANCELLATION_POLICY_SNAPSHOT_PENDING). */}
-      {onConfirm ? (
+          `tour.cancellationPolicy` do operador. Só exibição: sem checkbox de
+          aceite (decisão de produto pendente, ADR-016). A rota server-side
+          envia `id`/`version` em `marketplacePolicy`; a gravação do snapshot
+          upstream depende da migration 0080 aplicada/verificada no ambiente
+          alvo (CANCELLATION_POLICY_SNAPSHOT_PENDING). A UI não prova persistência.
+          Um único bloco: aparece com o checkout ligado (`onConfirm`), na
+          tentativa bloqueada por 409 ou quando a página entrega a política. */}
+      {showPolicy ? (
         <section
           aria-labelledby="booking-review-cancellation-policy"
           className="mt-6 rounded-2xl bg-foam px-4 py-3"
@@ -173,7 +171,6 @@ export function BookingReview({
           </ul>
         </section>
       ) : null}
-      {onConfirm ? (
       {onConfirm && !confirmationBlocked ? (
         <button
           type="button"

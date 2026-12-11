@@ -1,4 +1,4 @@
-import { isHoldExpired } from './hold-countdown';
+import { isStrictIsoTimestamp } from './iso-timestamp';
 
 /**
  * A reserva ainda pode receber uma NOVA tentativa de Pix? Espelha as
@@ -14,10 +14,10 @@ import { isHoldExpired } from './hold-countdown';
  * reserva encerrada.
  */
 export function isBookingPayable(
-  booking: { bookingStatus: string; holdExpiresAt: string | null },
+  booking: { bookingStatus: string; holdExpiresAt?: string | null },
   now: number = Date.now(),
 ): boolean {
-  if (booking.bookingStatus === 'cancelada' || booking.bookingStatus === 'confirmada') return false;
-  if (!booking.holdExpiresAt) return false;
-  return !isHoldExpired(booking.holdExpiresAt, now);
+  if (booking.bookingStatus !== 'pendente') return false;
+  const hold = booking.holdExpiresAt;
+  return isStrictIsoTimestamp(hold) && Date.parse(hold) > now;
 }

@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PaymentApiError } from '@/lib/payment-errors';
 import { createToursFlowClientKey } from '@/lib/toursflow-client-key';
 import type { NauticFlowBookingPaymentView, NauticFlowPaymentAttempt } from '@/types/payment';
-import type { NauticFlowBookingPaymentView, NauticFlowPaymentCreation } from '@/types/payment';
 
 // Só as chamadas de rede são mockadas; `mergePaymentAttemptIntoView` é pura e roda de verdade.
 vi.mock('@/lib/nauticflow-payments', async (importOriginal) => ({
@@ -53,10 +52,6 @@ function mockCreateSuccess() {
   vi.mocked(getNauticFlowBookingStatus).mockResolvedValue(successView);
 }
 
-const successCreation: NauticFlowPaymentCreation = {
-  paymentId: 'payment-1', status: 'pending', paymentMethod: 'pix', amountCents: 15000, currency: 'BRL',
-  pix: { payload: 'codigo-pix', encodedImage: 'imagem-teste', expirationDate: null },
-};
 
 function makePostRequest(body: unknown = { paymentMethod: 'pix' }, headers: Record<string, string> = {}) {
   return new Request(`https://toursflow.com.br/api/bookings/${BOOKING_ID}/payment`, {
@@ -95,34 +90,26 @@ describe('POST /api/bookings/[bookingId]/payment', () => {
     vi.unstubAllEnvs();
   });
 
-  it('cria Pix corretamente: chama o client server-only com bookingId/idempotencyKey/clientKey, devolve 201', async () => {
+  it('POST do NauticFlow devolve só a tentativa: a rota completa com o GET autoritativo e devolve a view', async () => {
     mockCreateSuccess();
-    vi.mocked(createNauticFlowPayment).mockResolvedValue(successCreation);
+    const holdExpiresAt = new Date(Date.now() + 60_000).toISOString();
+    vi.mocked(getNauticFlowBookingStatus).mockResolvedValue({ ...successView, holdExpiresAt, pix: undefined });
 
     const res = await POST(makePostRequest(), { params: Promise.resolve({ bookingId: BOOKING_ID }) });
+    const body = await res.json();
 
     expect(res.status).toBe(201);
-    const body = await res.json();
-    expect(body.data).toEqual(successCreation);
-
     expect(createNauticFlowPayment).toHaveBeenCalledTimes(1);
     const [sentBookingId, sentIdempotencyKey, sentClientKey] = vi.mocked(createNauticFlowPayment).mock.calls[0];
     expect(sentBookingId).toBe(BOOKING_ID);
     expect(sentIdempotencyKey).toBe(IDEMPOTENCY_KEY);
-    expect(sentClientKey).toBe(createToursFlowClientKey(TEST_IP)); // HMAC real, calculado server-side
-  });
-
-  it('POST do NauticFlow devolve só a tentativa: a rota completa com o GET autoritativo e devolve a view', async () => {
-    mockCreateSuccess();
-
-    const res = await POST(makePostRequest(), { params: Promise.resolve({ bookingId: BOOKING_ID }) });
-    const body = await res.json();
-
+    expect(sentClientKey).toBe(createToursFlowClientKey(TEST_IP));
     expect(getNauticFlowBookingStatus).toHaveBeenCalledTimes(1);
     expect(vi.mocked(getNauticFlowBookingStatus).mock.calls[0]).toEqual([BOOKING_ID, createToursFlowClientKey(TEST_IP)]);
     expect(body.data.totalCents).toBe(15000);
-    expect(body.data.holdExpiresAt).toBe('2026-09-01T12:15:00Z');
+    expect(body.data.holdExpiresAt).toBe(holdExpiresAt);
     expect(body.data.payment).toEqual({ status: 'pending', method: 'pix' });
+    expect(body.data.pix).toBeUndefined();
   });
 
   it('replay devolvendo paid: o status do GET chega ao navegador (nunca vira pending)', async () => {
@@ -155,7 +142,6 @@ describe('POST /api/bookings/[bookingId]/payment', () => {
 
   it('IGNORA X-ToursFlow-Client-Key enviado pelo navegador — sempre recalcula server-side', async () => {
     mockCreateSuccess();
-    vi.mocked(createNauticFlowPayment).mockResolvedValue(successCreation);
 
     const forjada = 'f'.repeat(64);
     await POST(makePostRequest({ paymentMethod: 'pix' }, { 'x-toursflow-client-key': forjada }), {
@@ -169,7 +155,6 @@ describe('POST /api/bookings/[bookingId]/payment', () => {
 
   it('nunca aceita amount no corpo — mesmo se o cliente mandar, não é repassado', async () => {
     mockCreateSuccess();
-    vi.mocked(createNauticFlowPayment).mockResolvedValue(successCreation);
 
     await POST(makePostRequest({ paymentMethod: 'pix', amount: 999999 }), { params: Promise.resolve({ bookingId: BOOKING_ID }) });
 
@@ -386,7 +371,6 @@ describe('Cache-Control (achado de auditoria corrigido, MEDIUM-2): nunca public/
 
   it('sucesso (201, criação de Pix)', async () => {
     mockCreateSuccess();
-    vi.mocked(createNauticFlowPayment).mockResolvedValue(successCreation);
     const res = await POST(makePostRequest(), { params: Promise.resolve({ bookingId: BOOKING_ID }) });
     assertNoStore(res);
   });

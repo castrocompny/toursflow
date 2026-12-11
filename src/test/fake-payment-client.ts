@@ -10,7 +10,7 @@ import type { NauticFlowBookingPaymentView, PaymentStatus } from '@/types/paymen
 export function createFakePaymentClient(overrides: Partial<NauticFlowBookingPaymentView> = {}) {
   let current: NauticFlowBookingPaymentView = {
     bookingId: 'fake-booking-1',
-    bookingStatus: 'pending',
+    bookingStatus: 'pendente',
     holdExpiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
     quantity: 1,
     priceCents: 15000,
@@ -24,15 +24,10 @@ export function createFakePaymentClient(overrides: Partial<NauticFlowBookingPaym
   };
 
   const client: PaymentClient = {
+    // Mesmo contrato da rota real do ToursFlow: o POST devolve a view
+    // normalizada (POST + GET feitos no servidor), nunca a tentativa crua.
     async createPixPayment() {
-      return {
-        paymentId: 'fake-payment-1',
-        status: current.payment?.status ?? 'pending',
-        paymentMethod: 'pix',
-        amountCents: current.totalCents,
-        currency: 'BRL',
-        ...(current.pix ? { pix: { ...current.pix, encodedImage: current.pix.encodedImage ?? 'fake-image' } } : {}),
-      };
+      return current;
     },
     async getBookingPaymentStatus() {
       return current;

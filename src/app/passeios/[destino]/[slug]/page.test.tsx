@@ -5,9 +5,10 @@ import type { BookingRequestInput } from '@/types/booking';
 import type { TourWithRelations } from '@/types';
 import { createNauticFlowBooking } from '@/lib/nauticflow-bookings';
 
-// A política mostrada ao turista antes de reservar precisa ser a mesma que a
-// reserva registra no NauticFlow (`marketplacePolicy`, contrato §12). Com o
-// checkout desligado, a página é só informativa e segue com o texto do operador.
+// A política mostrada ao turista antes de reservar é a mesma constante que a
+// rota server-side envia ao NauticFlow (`marketplacePolicy`, contrato §12).
+// A persistência do snapshot depende da migration 0080 aplicada/verificada.
+// Com ou sem checkout, a página exibe só a política do marketplace (ADR-016), uma vez.
 
 const flags = vi.hoisted(() => ({ checkout: false }));
 vi.mock('@/lib/feature-flags', () => ({
@@ -54,7 +55,10 @@ function visibleText(html: string) {
 
 async function renderTourPage() {
   const html = renderToStaticMarkup(
-    await TourPage({ params: Promise.resolve({ destino: 'buzios', slug: 'passeio-de-lancha-pelas-ilhas' }) }),
+    await TourPage({
+      params: Promise.resolve({ destino: 'buzios', slug: 'passeio-de-lancha-pelas-ilhas' }),
+      searchParams: Promise.resolve({}),
+    }),
   );
   return visibleText(html);
 }
@@ -115,14 +119,25 @@ describe('/passeios/[destino]/[slug] — política de cancelamento', () => {
     }
   });
 
-  it('com checkout desligado, a página informativa continua exibindo a política do operador', async () => {
+  it('com checkout desligado, a página continua exibindo só a política do marketplace (ADR-016), nunca a do operador', async () => {
     flags.checkout = false;
     const sent = await sentMarketplacePolicy();
 
     const text = await renderTourPage();
 
-    expect(text).toContain(OPERATOR_POLICY);
-    for (const term of sent.terms) expect(text).not.toContain(term);
+    expect(text).not.toContain(OPERATOR_POLICY);
+    expect(text).toContain(sent.summary);
+    for (const term of sent.terms) expect(text).toContain(term);
+  });
+
+  it.each([true, false])('checkout=%s: cada termo da política aparece uma única vez na página', async (checkout) => {
+    flags.checkout = checkout;
+    const sent = await sentMarketplacePolicy();
+
+    const text = await renderTourPage();
+
+    expect(text.split(sent.summary).length - 1).toBe(1);
+    for (const term of sent.terms) expect(text.split(term).length - 1, term).toBe(1);
   });
 
   it('com checkout ligado, entrega ao BookingSelector (cliente) só summary e terms, iguais aos enviados ao NauticFlow', async () => {

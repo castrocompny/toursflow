@@ -1,3 +1,5 @@
+import { isStrictIsoTimestamp } from './iso-timestamp';
+
 /**
  * Cálculo do hold de reserva — a autoridade é sempre `holdExpiresAt`, o
  * timestamp devolvido pelo NauticFlow, nunca uma contagem fixa de 15:00
@@ -7,7 +9,7 @@
 
 /** Nunca negativo — hold já expirado vira 0, não um número negativo. */
 export function msUntilExpiry(holdExpiresAtIso: string, now: number = Date.now()): number {
-  return Math.max(0, new Date(holdExpiresAtIso).getTime() - now);
+  return isStrictIsoTimestamp(holdExpiresAtIso) ? Math.max(0, Date.parse(holdExpiresAtIso) - now) : 0;
 }
 
 export function isHoldExpired(holdExpiresAtIso: string, now: number = Date.now()): boolean {

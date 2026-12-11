@@ -2,6 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { formatCountdown, isHoldExpired, msUntilExpiry } from './hold-countdown';
 
 describe('msUntilExpiry', () => {
+  it('treats an impossible calendar date as expired', () => {
+    expect(msUntilExpiry('2099-02-30T12:00:00Z', Date.parse('2026-09-01T12:00:00Z'))).toBe(0);
+  });
+
+  it('accepts a leap day with fractional seconds and a numeric offset', () => {
+    expect(msUntilExpiry('2028-02-29T09:00:01.250000-03:00', Date.parse('2028-02-29T12:00:00Z'))).toBe(1250);
+  });
+
   it('calcula a diferença entre holdExpiresAt e agora', () => {
     const now = new Date('2026-09-01T12:00:00Z').getTime();
     const holdExpiresAt = '2026-09-01T12:15:00Z';

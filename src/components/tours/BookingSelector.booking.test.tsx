@@ -288,7 +288,7 @@ describe('BookingSelector — confirmação de reserva (BOOKING_CHECKOUT_ENABLED
 
     expect(window.location.href).toBe(initialHref);
     expect(window.location.search).toBe('');
-    expect(window.localStorage.length).toBe(0);
+    expect(window.localStorage?.length ?? 0).toBe(0);
     expect(window.sessionStorage.length).toBe(0);
   });
 

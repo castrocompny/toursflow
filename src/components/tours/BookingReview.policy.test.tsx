@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Departure } from '@/types';
 // Só o teste lê o módulo do servidor, para usar a mesma política que a página
@@ -38,7 +38,7 @@ const policy = {
 
 function goToReview(withPolicy = true) {
   render(<BookingSelector departures={[available]} cancellationPolicy={withPolicy ? policy : undefined} />);
-  const departureButton = screen.getAllByRole('button').find((el) => el.getAttribute('aria-pressed') !== null)!;
+  const departureButton = within(screen.getByRole('list')).getAllByRole('button').find((el) => el.getAttribute('aria-pressed') !== null)!;
   fireEvent.click(departureButton);
   fireEvent.click(screen.getByRole('button', { name: /continuar reserva/i }));
   fireEvent.change(screen.getByLabelText(/nome completo/i), { target: { value: 'Turista Teste' } });

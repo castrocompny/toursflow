@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
+import { Profiler, StrictMode, useState } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { NotImplementedPaymentClient, PaymentClientError } from '@/lib/payment-client';
 import { NotImplementedPaymentClient, PaymentClientError, ToursFlowPaymentClient } from '@/lib/payment-client';
 import { createFakePaymentClient } from '@/test/fake-payment-client';
 import { PixPayment } from './PixPayment';
@@ -41,6 +41,132 @@ describe('PixPayment', () => {
     vi.useRealTimers();
   });
 
+  it.each(['cancelada', 'confirmada', 'unknown'])('hides Pix for booking status %s and verifies without POST', async (bookingStatus) => {
+    const fake = createFakePaymentClient();
+    const initialView = { ...fake.current, bookingStatus };
+    const createPixPayment = vi.fn();
+    const getBookingPaymentStatus = vi.fn().mockResolvedValue(initialView);
+    render(<PixPayment bookingId="booking-1" idempotencyKey="idem-1" initialView={initialView}
+      paymentClient={{ createPixPayment, getBookingPaymentStatus }} onPaid={vi.fn()} />);
+    await flush();
+
+    expect(screen.queryByTestId('pix-copy-paste')).toBeNull();
+    expect(screen.queryByRole('button', { name: /recuperar pix|gerar.*pix/i })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Verificar pagamento' }));
+    await flush();
+    expect(getBookingPaymentStatus).toHaveBeenCalledExactlyOnceWith('booking-1');
+    expect(createPixPayment).not.toHaveBeenCalled();
+  });
+
+  it.each([null, '2099-03-01T12:00:00Z'])('never renders an existing Pix with an impossible hold (Pix expiry %s)', async (expirationDate) => {
+    const fake = createFakePaymentClient();
+    const initialView = {
+      ...fake.current,
+      holdExpiresAt: '2099-02-30T12:00:00Z',
+      pix: { payload: 'invalid-hold-pix', expirationDate },
+    };
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const commits: string[] = [];
+    render(<Profiler id="pix" onRender={() => commits.push(container.textContent ?? '')}>
+      <PixPayment bookingId="booking-1" holdExpiresAt={fake.current.holdExpiresAt} idempotencyKey="idem-1"
+        paymentClient={fake.client} initialView={initialView} onPaid={vi.fn()} />
+    </Profiler>, { container });
+    await flush();
+    expect(commits.length).toBeGreaterThan(0);
+    expect(commits.join()).not.toContain('invalid-hold-pix');
+    expect(screen.queryByTestId('pix-copy-paste')).toBeNull();
+  });
+
+  it.each([undefined, 'invalid', '2000-01-01T00:00:00Z'])('does not POST with an unusable hold (%s)', async (holdExpiresAt) => {
+    const fake = createFakePaymentClient();
+    const createPixPayment = vi.fn(fake.client.createPixPayment);
+    render(<PixPayment bookingId="booking-1" holdExpiresAt={holdExpiresAt} idempotencyKey="idem-1"
+      paymentClient={{ ...fake.client, createPixPayment }} onPaid={vi.fn()} />);
+    await flush();
+    expect(createPixPayment).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Verificar pagamento' })).toBeTruthy();
+  });
+
+  it('keeps manual verification after an ambiguous create when the hold expires before retry', async () => {
+    const fake = createFakePaymentClient();
+    const createPixPayment = vi.fn().mockRejectedValue(new PaymentClientError('NETWORK_ERROR', 'Network error'));
+    const getBookingPaymentStatus = vi.fn().mockResolvedValue(fake.current);
+    const expires = '2026-09-01T12:01:00Z';
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const commits: string[] = [];
+    render(<Profiler id="pix" onRender={() => commits.push(container.textContent ?? '')}>
+      <PixPayment bookingId="booking-1" holdExpiresAt={expires} idempotencyKey="idem-1"
+        paymentClient={{ createPixPayment, getBookingPaymentStatus }} onPaid={vi.fn()} />
+    </Profiler>, { container });
+    await flush();
+    const retry = screen.getByRole('button', { name: 'Tentar gerar Pix novamente' });
+    vi.setSystemTime(Date.parse(expires));
+    commits.length = 0;
+    fireEvent.click(retry);
+    await flush();
+    expect(createPixPayment).toHaveBeenCalledTimes(1);
+    expect(commits.join()).not.toContain('Gerando Pix');
+    fireEvent.click(screen.getByRole('button', { name: 'Verificar pagamento' }));
+    await flush();
+    expect(getBookingPaymentStatus).toHaveBeenCalledExactlyOnceWith('booking-1');
+  });
+
+  it.each(['manual', 'polling'])('keeps a conflicted key verification-only after %s reports pending without Pix', async (source) => {
+    const fake = createFakePaymentClient();
+    const pending = { ...fake.current, pix: undefined };
+    const createPixPayment = vi.fn().mockRejectedValue(
+      new PaymentClientError('PAYMENT_IDEMPOTENCY_CONFLICT', 'Chave em conflito'),
+    );
+    const getBookingPaymentStatus = vi.fn()
+      .mockResolvedValueOnce(source === 'manual' ? pending : fake.current)
+      .mockResolvedValue(pending);
+    render(<PixPayment bookingId="booking-1" holdExpiresAt={pending.holdExpiresAt} idempotencyKey="idem-1"
+      paymentClient={{ createPixPayment, getBookingPaymentStatus }} onPaid={vi.fn()} />);
+    await flush();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Verificar pagamento' }));
+    await flush();
+    if (source === 'polling') {
+      expect(screen.getByTestId('pix-copy-paste')).toBeTruthy();
+      await advance(5000);
+    }
+
+    expect(screen.queryByTestId('pix-copy-paste')).toBeNull();
+    expect(screen.queryByRole('button', { name: /recuperar pix|gerar.*pix/i })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Verificar pagamento' }));
+    await flush();
+    expect(getBookingPaymentStatus).toHaveBeenCalledTimes(source === 'manual' ? 2 : 3);
+    expect(createPixPayment).toHaveBeenCalledExactlyOnceWith('booking-1', 'idem-1');
+  });
+
+  it('issues one POST per create and new-attempt click in StrictMode', async () => {
+    const fake = createFakePaymentClient();
+    const createPixPayment = vi.fn()
+      .mockResolvedValueOnce({ ...fake.current, payment: { status: 'failed', method: 'pix' } })
+      .mockResolvedValue(fake.current);
+    const paymentClient = { ...fake.client, createPixPayment };
+
+    function Checkout() {
+      const [key, setKey] = useState<string>();
+      if (!key) return <button onClick={() => setKey('first')}>Pagar com Pix</button>;
+      return <PixPayment key={key} bookingId="booking-1" idempotencyKey={key}
+        holdExpiresAt={fake.current.holdExpiresAt}
+        paymentClient={paymentClient} onPaid={vi.fn()} onNewAttempt={() => setKey('second')} />;
+    }
+
+    render(<StrictMode><Checkout /></StrictMode>);
+    expect(createPixPayment).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Pagar com Pix' }));
+    await flush();
+    expect(createPixPayment.mock.calls).toEqual([['booking-1', 'first']]);
+    fireEvent.click(screen.getByRole('button', { name: 'Gerar novo Pix' }));
+    await flush();
+    expect(createPixPayment.mock.calls).toEqual([['booking-1', 'first'], ['booking-1', 'second']]);
+    expect(screen.getByTestId('pix-copy-paste')).toBeTruthy();
+  });
+
   it('gera o Pix e mostra QR/copia-e-cola + countdown', async () => {
     const fake = createFakePaymentClient({
       pix: { payload: 'codigo-teste-123', expirationDate: '2026-09-01T12:15:00Z' },
@@ -53,13 +179,17 @@ describe('PixPayment', () => {
     expect(screen.getByTestId('pix-countdown').textContent).toBe('15:00');
   });
 
-  it('mostra amountCents do POST e usa o prazo da reserva quando a expiração do QR é nula', async () => {
-    const fetchSpy = vi.fn().mockResolvedValueOnce(Response.json({ data: {
-      paymentId: 'payment-1', status: 'pending', paymentMethod: 'pix', amountCents: 12345, currency: 'BRL',
+  it('view do POST (rota real) com expirationDate nula: mostra totalCents e usa o prazo da vaga', async () => {
+    const view = {
+      ...createFakePaymentClient({ bookingId: 'booking-1' }).current,
+      holdExpiresAt: '2026-09-01T12:10:00Z',
+      totalCents: 12345,
       pix: { payload: 'codigo-teste', encodedImage: 'imagem-teste', expirationDate: null },
-    } }, { status: 201 }));
+    };
+    const fetchSpy = vi.fn().mockResolvedValueOnce(Response.json({ data: view }, { status: 201 }));
     vi.stubGlobal('fetch', fetchSpy);
-    render(<PixPayment bookingId="booking-1" holdExpiresAt="2026-09-01T12:10:00Z" idempotencyKey="idem-1" paymentClient={new ToursFlowPaymentClient()} onPaid={vi.fn()} />);
+    render(<PixPayment bookingId="booking-1" idempotencyKey="idem-1" holdExpiresAt={view.holdExpiresAt} paymentClient={new ToursFlowPaymentClient()} onPaid={vi.fn()} />);
+    await flush();
     await flush();
 
     expect(screen.getByTestId('pix-countdown').textContent).toBe('10:00');
@@ -67,21 +197,52 @@ describe('PixPayment', () => {
     expect(fetchSpy.mock.calls.map(([, init]) => init.method)).toEqual(['POST']);
   });
 
-  it('POST 200 com status paid e sem QR consulta o GET imediatamente e entrega os dados da reserva', async () => {
-    const paid = createFakePaymentClient({ bookingId: 'booking-1', payment: { status: 'paid', method: 'pix' } }).current;
-    const fetchSpy = vi.fn()
-      .mockResolvedValueOnce(Response.json({ data: {
-        paymentId: 'payment-1', status: 'paid', paymentMethod: 'pix', amountCents: paid.totalCents, currency: 'BRL',
-      } }))
-      .mockResolvedValueOnce(Response.json({ data: paid }));
+  it('view do POST já paid: entrega a view ao onPaid sem GET extra e sem QR', async () => {
+    const paid = { ...createFakePaymentClient({ bookingId: 'booking-1', payment: { status: 'paid', method: 'pix' } }).current, pix: undefined };
+    const fetchSpy = vi.fn().mockResolvedValueOnce(Response.json({ data: paid }, { status: 201 }));
     vi.stubGlobal('fetch', fetchSpy);
     const onPaid = vi.fn();
-    render(<PixPayment bookingId="booking-1" idempotencyKey="idem-1" paymentClient={new ToursFlowPaymentClient()} onPaid={onPaid} />);
+    render(<PixPayment bookingId="booking-1" idempotencyKey="idem-1" holdExpiresAt={paid.holdExpiresAt} paymentClient={new ToursFlowPaymentClient()} onPaid={onPaid} />);
+    await flush();
     await flush();
 
-    expect(fetchSpy.mock.calls.map(([, init]) => init.method)).toEqual(['POST', 'GET']);
+    expect(fetchSpy.mock.calls.map(([, init]) => init.method)).toEqual(['POST']);
     expect(onPaid.mock.calls).toEqual([[paid]]);
     expect(screen.queryByTestId('pix-copy-paste')).toBeNull();
+  });
+
+  it('POST devolvendo a tentativa crua (fora do contrato) é resultado incerto: oferece retry com a mesma key, sem GET automático', async () => {
+    const fetchSpy = vi.fn().mockResolvedValueOnce(Response.json({ data: {
+      paymentId: 'payment-1', status: 'pending', paymentMethod: 'pix', amountCents: 12345, currency: 'BRL',
+    } }, { status: 201 }));
+    vi.stubGlobal('fetch', fetchSpy);
+    render(<PixPayment bookingId="booking-1" idempotencyKey="idem-1" holdExpiresAt={createFakePaymentClient().current.holdExpiresAt} paymentClient={new ToursFlowPaymentClient()} onPaid={vi.fn()} />);
+    await flush();
+    await flush();
+
+    expect(screen.getByRole('button', { name: /tentar gerar pix novamente/i })).toBeTruthy();
+    expect(screen.queryByTestId('pix-copy-paste')).toBeNull();
+    expect(fetchSpy.mock.calls.map(([, init]) => init.method)).toEqual(['POST']);
+  });
+
+  it.each(['hold', 'QR'] as const)('never commits the Pix payload at the initial %s expiry', async (first) => {
+    const expired = new Date(Date.now()).toISOString();
+    const live = '2026-09-01T12:15:00Z';
+    const fake = createFakePaymentClient({
+      holdExpiresAt: first === 'hold' ? expired : live,
+      pix: { payload: 'expired-pix', expirationDate: first === 'QR' ? expired : live },
+    });
+    const visibleAtCommit: boolean[] = [];
+    render(
+      <Profiler id="pix" onRender={() => visibleAtCommit.push(screen.queryByTestId('pix-copy-paste') !== null)}>
+        <PixPayment bookingId="booking-1" idempotencyKey="idem-1" initialView={fake.current}
+          paymentClient={fake.client} onPaid={vi.fn()} />
+      </Profiler>,
+    );
+    await flush();
+
+    expect(visibleAtCommit).not.toContain(true);
+    expect(screen.getByRole('button', { name: /verificar pagamento/i })).toBeTruthy();
   });
 
   it('countdown diminui com o tempo', async () => {
@@ -158,47 +319,94 @@ describe('PixPayment', () => {
     expect(screen.getByText(/pagamento parcialmente estornado/i)).toBeTruthy();
   });
 
-  it.each(['vaga', 'QR'] as const)('vence primeiro o prazo de %s: esconde o QR e ainda confirma um recebimento posterior', async (first) => {
+  it.each(['vaga', 'QR'] as const)('vence primeiro o prazo de %s: esconde o QR, reconcilia e ainda confirma um recebimento posterior', async (first) => {
     const short = '2026-09-01T12:00:02Z';
     const long = '2026-09-01T12:15:00Z';
     const fake = createFakePaymentClient({
       bookingId: 'booking-1',
-      // O POST real pode omitir o prazo da vaga. Nesse caso ele vem da reserva já criada.
-      holdExpiresAt: first === 'vaga' ? undefined : long,
+      holdExpiresAt: first === 'vaga' ? short : long,
       pix: { payload: 'x', expirationDate: first === 'QR' ? short : long },
     });
     const create = vi.spyOn(fake.client, 'createPixPayment');
     const get = vi.spyOn(fake.client, 'getBookingPaymentStatus');
     const onPaid = vi.fn();
-    render(<PixPayment bookingId="booking-1" holdExpiresAt={first === 'vaga' ? short : long} idempotencyKey="idem-1" paymentClient={fake.client} onPaid={onPaid} />);
+    render(<PixPayment bookingId="booking-1" idempotencyKey="idem-1" holdExpiresAt={fake.current.holdExpiresAt} paymentClient={fake.client} onPaid={onPaid} />);
     await flush();
     expect(screen.getByTestId('pix-countdown').textContent).toBe('0:02');
 
-    await act(async () => { vi.advanceTimersByTime(2000); });
+    await advance(1999);
+    expect(screen.getByTestId('pix-copy-paste')).toBeTruthy();
+    await advance(1);
+    expect(get).not.toHaveBeenCalled();
     expect(screen.queryByTestId('pix-copy-paste')).toBeNull();
-    expect(screen.getByText('Pagamento em verificação')).toBeTruthy();
-    expect(get.mock.calls).toEqual([['booking-1']]);
+    expect(screen.getByText(/verificando pagamento/i)).toBeTruthy();
 
     fake.setStatus('paid');
     fireEvent.click(screen.getByRole('button', { name: /verificar pagamento/i }));
     await flush();
     expect(onPaid).toHaveBeenCalledTimes(1);
-    expect(get.mock.calls).toEqual([['booking-1'], ['booking-1']]);
+    expect(get.mock.calls.every(([id]) => id === 'booking-1')).toBe(true);
     expect(create.mock.calls).toEqual([['booking-1', 'idem-1']]);
   });
 
-  it('HOLD_EXPIRED consulta a mesma reserva sem tentar gerar Pix novamente', async () => {
-    const fake = createFakePaymentClient({ bookingId: 'booking-1', payment: null });
-    const client = {
-      createPixPayment: vi.fn().mockRejectedValue(new PaymentClientError('HOLD_EXPIRED', 'Prazo vencido.')),
-      getBookingPaymentStatus: vi.fn(fake.client.getBookingPaymentStatus),
-    };
-    render(<PixPayment bookingId="booking-1" idempotencyKey="idem-1" paymentClient={client} onPaid={vi.fn()} />);
+  it.each(['HOLD_EXPIRED', 'BOOKING_NOT_PENDING', null] as const)(
+    'keeps verifying an explicit replay when the hold expires before its result (%s)',
+    async (code) => {
+      const live = createFakePaymentClient({ bookingId: 'booking-1', payment: null, pix: undefined }).current;
+      const expired = { ...live, holdExpiresAt: new Date(Date.now() + 1000).toISOString() };
+      let complete!: () => void;
+      const create = vi.fn(() => new Promise<typeof live>((resolve, reject) => {
+        complete = () => code ? reject(new PaymentClientError(code, 'Prazo vencido.')) : resolve(expired);
+      }));
+      const get = vi.fn().mockResolvedValueOnce(expired).mockResolvedValue({
+        ...expired, payment: { status: 'paid', method: 'pix' },
+      });
+      const onPaid = vi.fn();
+      render(<PixPayment bookingId="booking-1" idempotencyKey="idem-1" initialView={expired}
+        paymentClient={{ createPixPayment: create, getBookingPaymentStatus: get }}
+        onPaid={onPaid} onStartNewBooking={vi.fn()} />);
+      await flush();
+      expect(create).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: /recuperar pix/i }));
+      vi.setSystemTime(Date.now() + 1001);
+      complete();
+      await flush();
+
+      expect(screen.queryByRole('button', { name: /fazer outra reserva/i })).toBeNull();
+      expect(screen.queryByText(/nenhum valor foi cobrado/i)).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: /verificar pagamento/i }));
+      await flush();
+      if (!code) {
+        fireEvent.click(screen.getByRole('button', { name: /verificar pagamento/i }));
+        await flush();
+      }
+      expect(onPaid).toHaveBeenCalledTimes(1);
+      expect(get.mock.calls).toEqual([['booking-1'], ['booking-1']]);
+      expect(create.mock.calls).toEqual([['booking-1', 'idem-1']]);
+    },
+  );
+
+  it('keeps manual verification after a null GET and shows a later definitive failure', async () => {
+    const fake = createFakePaymentClient({ bookingId: 'booking-1', payment: null, pix: undefined });
+    const expired = { ...fake.current, holdExpiresAt: new Date(Date.now() - 1).toISOString() };
+    const create = vi.fn().mockRejectedValue(new PaymentClientError('PAYMENT_ALREADY_ACTIVE', 'Verifique.'));
+    const get = vi.fn().mockResolvedValueOnce(expired).mockResolvedValue({
+      ...expired, payment: { status: 'failed', method: 'pix' },
+    });
+    render(<PixPayment bookingId="booking-1" idempotencyKey="idem-1"
+      holdExpiresAt={fake.current.holdExpiresAt}
+      paymentClient={{ createPixPayment: create, getBookingPaymentStatus: get }}
+      onPaid={vi.fn()} onNewAttempt={vi.fn()} onStartNewBooking={vi.fn()} />);
     await flush();
-    expect(client.getBookingPaymentStatus.mock.calls).toEqual([['booking-1']]);
-    expect(client.createPixPayment.mock.calls).toEqual([['booking-1', 'idem-1']]);
-    expect(screen.getByText('Pagamento em verificação')).toBeTruthy();
-    expect(screen.queryByTestId('pix-copy-paste')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /verificar pagamento/i }));
+    await flush();
+    expect(screen.queryByRole('button', { name: /fazer outra reserva/i })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /verificar pagamento/i }));
+    await flush();
+    expect(screen.getByRole('button', { name: /fazer outra reserva/i })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /gerar novo pix/i })).toBeNull();
+    expect(create.mock.calls).toEqual([['booking-1', 'idem-1']]);
+    expect(get.mock.calls).toEqual([['booking-1'], ['booking-1']]);
   });
 
   it('client indisponível (NotImplementedPaymentClient): mostra erro seguro, nunca quebra', async () => {
@@ -206,6 +414,7 @@ describe('PixPayment', () => {
       <PixPayment
         bookingId="booking-1"
         idempotencyKey="idem-1"
+        holdExpiresAt={createFakePaymentClient().current.holdExpiresAt}
         paymentClient={new NotImplementedPaymentClient()}
         onPaid={vi.fn()}
       />,
@@ -216,32 +425,51 @@ describe('PixPayment', () => {
   });
 
   it.each(['PAYMENT_PROVIDER_ERROR', 'PAYMENT_SERVICE_UNAVAILABLE', 'NETWORK_ERROR', 'INTERNAL_ERROR'] as const)(
-    '%s: consulta a mesma reserva na mesma tela, sem reemitir Pix', async (code) => {
-      const fake = createFakePaymentClient();
-      const initialView = await fake.client.getBookingPaymentStatus('booking-1');
-      const paid = { ...initialView, bookingId: 'booking-1', payment: { status: 'paid', method: 'pix' } } as const;
+    '%s (resultado incerto): nenhum POST automático; retry explícito usa a MESMA key e recupera a mesma tentativa', async (code) => {
+      const fake = createFakePaymentClient({ bookingId: 'booking-1' });
+      const paid = { ...fake.current, payment: { status: 'paid', method: 'pix' }, pix: undefined } as const;
       const client = {
-        createPixPayment: vi.fn().mockRejectedValue(new PaymentClientError(code, 'Tente novamente.')),
-        getBookingPaymentStatus: vi.fn()
-          .mockResolvedValueOnce({ ...paid, payment: null, pix: undefined })
+        createPixPayment: vi.fn()
+          .mockRejectedValueOnce(new PaymentClientError(code, 'Tente novamente.'))
           .mockResolvedValueOnce(paid),
+        getBookingPaymentStatus: vi.fn(),
       };
       const onPaid = vi.fn();
-      render(<PixPayment bookingId="booking-1" idempotencyKey="idem-1" paymentClient={client} onPaid={onPaid} />);
+      render(<PixPayment bookingId="booking-1" idempotencyKey="idem-1" holdExpiresAt={fake.current.holdExpiresAt} paymentClient={client} onPaid={onPaid} />);
       await flush();
 
-      expect(client.getBookingPaymentStatus.mock.calls).toEqual([['booking-1']]);
-      expect(screen.getByText('Pagamento em verificação')).toBeTruthy();
+      expect(screen.getByRole('alert').textContent).toBe('Tente novamente.');
       expect(screen.queryByTestId('pix-copy-paste')).toBeNull();
       expect(onPaid).not.toHaveBeenCalled();
+      await advance(60_000);
+      expect(client.createPixPayment).toHaveBeenCalledTimes(1); // nada automático
 
-      fireEvent.click(screen.getByRole('button', { name: /verificar pagamento/i }));
+      fireEvent.click(screen.getByRole('button', { name: /tentar gerar pix novamente/i }));
       await flush();
-      expect(client.getBookingPaymentStatus.mock.calls).toEqual([['booking-1'], ['booking-1']]);
-      expect(client.createPixPayment.mock.calls).toEqual([['booking-1', 'idem-1']]);
+      expect(client.createPixPayment.mock.calls).toEqual([['booking-1', 'idem-1'], ['booking-1', 'idem-1']]);
+      expect(client.getBookingPaymentStatus).not.toHaveBeenCalled();
       expect(onPaid.mock.calls).toEqual([[paid]]);
     },
   );
+
+  it('verifies an ambiguous create error by GET without replaying the POST', async () => {
+    const paid = createFakePaymentClient({ payment: { status: 'paid', method: 'pix' } }).current;
+    const client = {
+      createPixPayment: vi.fn().mockRejectedValue(new PaymentClientError('NETWORK_ERROR', 'Tente novamente.')),
+      getBookingPaymentStatus: vi.fn().mockResolvedValue(paid),
+    };
+    const onPaid = vi.fn();
+    render(<PixPayment bookingId="booking-1" idempotencyKey="idem-1" holdExpiresAt={paid.holdExpiresAt} paymentClient={client} onPaid={onPaid} />);
+    await flush();
+    expect(client.getBookingPaymentStatus).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: /tentar gerar pix novamente/i })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /verificar pagamento/i }));
+    await flush();
+    expect(client.getBookingPaymentStatus.mock.calls).toEqual([['booking-1']]);
+    expect(client.createPixPayment.mock.calls).toEqual([['booking-1', 'idem-1']]);
+    expect(onPaid.mock.calls).toEqual([[paid]]);
+  });
 
   it('erro do servidor na criação (ex.: PAYMENT_PROVIDER_NOT_ENABLED) mostra a mensagem segura mapeada', async () => {
     const client = {
@@ -254,7 +482,7 @@ describe('PixPayment', () => {
       },
     };
 
-    render(<PixPayment bookingId="booking-1" idempotencyKey="idem-1" paymentClient={client} onPaid={vi.fn()} />);
+    render(<PixPayment bookingId="booking-1" idempotencyKey="idem-1" holdExpiresAt={createFakePaymentClient().current.holdExpiresAt} paymentClient={client} onPaid={vi.fn()} />);
     await flush();
 
     expect(screen.getByText(/pagamento online ainda não está disponível/i)).toBeTruthy();
@@ -286,7 +514,7 @@ describe('PixPayment — reconciliação pós-expiração local', () => {
     const getStatus = vi.spyOn(fake.client, 'getBookingPaymentStatus');
     const createPix = vi.spyOn(fake.client, 'createPixPayment');
     const onPaid = vi.fn();
-    render(<PixPayment bookingId="booking-1" idempotencyKey="idem-1" paymentClient={fake.client} onPaid={onPaid} />);
+    render(<PixPayment bookingId="booking-1" idempotencyKey="idem-1" holdExpiresAt={fake.current.holdExpiresAt} paymentClient={fake.client} onPaid={onPaid} />);
     return { fake, getStatus, createPix, onPaid };
   }
 

@@ -2,8 +2,9 @@
 
 import { useEffect, useState, type ReactNode } from 'react';
 import { usePathname } from 'next/navigation';
-import { PAYMENTS_UI_ENABLED } from '@/lib/feature-flags';
+import { BOOKING_CHECKOUT_ENABLED, PAYMENTS_UI_ENABLED } from '@/lib/feature-flags';
 import { findBookingRecovery, listCompletedBookings } from '@/lib/booking-recovery';
+import { readRoutePixAttempt } from '@/lib/pix-attempt-marker';
 import { BookingSelector } from './BookingSelector';
 
 /** `/passeios/{destino}/{slug}` → `slug` (= `tour.slug`, o mesmo gravado na recuperação). */
@@ -33,7 +34,8 @@ export function BookingRecoveryFallback({ children }: { children: ReactNode }) {
     if (!PAYMENTS_UI_ENABLED) return;
     const slug = tourSlugFromPathname(pathname);
     // Checkout ativo OU compra paga guardada (comprovante) deste passeio.
-    if (slug && (findBookingRecovery(slug) || listCompletedBookings(slug).length > 0)) setTourSlug(slug);
+    if (slug && pathname && (findBookingRecovery(slug) || listCompletedBookings(slug).length > 0
+      || (BOOKING_CHECKOUT_ENABLED && readRoutePixAttempt(pathname)))) setTourSlug(slug);
   }, [pathname]);
 
   if (!tourSlug || dismissed) return <>{children}</>;

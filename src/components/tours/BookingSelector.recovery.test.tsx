@@ -151,6 +151,348 @@ describe('BookingSelector — recuperação depois de reload (sem POST automáti
     window.sessionStorage.clear();
   });
 
+  it('keeps GET verification and sends no payment POST for an unknown booking status', async () => {
+    saveRecovery({ bookingId: BOOKING_ID, paymentIdempotencyKey: SAVED_KEY });
+    const fetchSpy = makeFetch([() => ok({ ...view(null), bookingStatus: 'em_analise' }), () => ok(view('paid', false))]);
+    vi.stubGlobal('fetch', fetchSpy);
+
+    render(<BookingSelector departures={[]} tourSlug={TOUR_SLUG} />);
+    await flush();
+    const replay = screen.queryByRole('button', { name: 'Recuperar Pix' });
+    if (replay) fireEvent.click(replay);
+    await flush();
+    expect(paymentPosts(fetchSpy)).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Verificar pagamento' }));
+    await flush();
+    expect(screen.getByRole('heading', { name: 'Pagamento recebido' })).toBeTruthy();
+    expect(statusGets(fetchSpy)).toHaveLength(2);
+  });
+
+  it.each(['initial', 'manual'] as const)('exits marker-only paid recovery after the %s GET', async (source) => {
+    const marker = `toursflow:pix-attempt:v1:${window.location.pathname}`;
+    const original = JSON.stringify({ bookingId: BOOKING_ID, idempotencyKey: SAVED_KEY });
+    const otherRoute = 'toursflow:pix-attempt:v1:/outro-passeio';
+    window.sessionStorage.setItem(marker, original);
+    window.sessionStorage.setItem(otherRoute, original);
+    const paid = () => ok(view('paid', false));
+    const fetchSpy = makeFetch(source === 'initial' ? [paid] : [() => ok(view(null)), paid]);
+    const dismiss = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    render(<BookingSelector departures={[]} tourSlug={TOUR_SLUG} onRecoveryDismissed={dismiss} />);
+    await flush();
+    if (source === 'manual') {
+      fireEvent.click(screen.getByRole('button', { name: 'Verificar pagamento' }));
+      await flush();
+    }
+
+    expect(screen.getByText('Pix recebido')).toBeTruthy();
+    expect(window.sessionStorage.getItem(marker)).toBe(original);
+    fireEvent.click(screen.getByRole('button', { name: 'Fazer outra reserva' }));
+    expect(window.sessionStorage.getItem(marker)).toBeNull();
+    expect(window.sessionStorage.getItem(otherRoute)).toBe(original);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(paymentPosts(fetchSpy)).toHaveLength(0);
+    expect(bookingPosts(fetchSpy)).toHaveLength(0);
+  });
+
+  it.each(['registry', 'marker-only'] as const)(
+    'retains %s recovery after non-404 BOOKING_NOT_FOUND on initial and manual GETs',
+    async (source) => {
+      if (source === 'registry') saveRecovery({ bookingId: BOOKING_ID, paymentIdempotencyKey: SAVED_KEY });
+      const marker = `toursflow:pix-attempt:v1:${window.location.pathname}`;
+      const original = JSON.stringify({ bookingId: BOOKING_ID, idempotencyKey: SAVED_KEY });
+      window.sessionStorage.setItem(marker, original);
+      const fetchSpy = makeFetch([
+        () => fail(500, 'BOOKING_NOT_FOUND'),
+        () => ok(view(null)),
+        () => fail(400, 'BOOKING_NOT_FOUND'),
+        () => ok(view('paid', false)),
+      ]);
+      const dismiss = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
+
+      render(<BookingSelector departures={[]} tourSlug={TOUR_SLUG} onRecoveryDismissed={dismiss} />);
+      await flush();
+      expect(window.sessionStorage.getItem(marker)).toBe(original);
+      fireEvent.click(screen.getByRole('button', { name: /verificar (pagamento|novamente)/i }));
+      await flush();
+      fireEvent.click(screen.getByRole('button', { name: 'Verificar pagamento' }));
+      await flush();
+      expect(window.sessionStorage.getItem(marker)).toBe(original);
+      expect(dismiss).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: 'Verificar pagamento' }));
+      await flush();
+      expect(statusGets(fetchSpy)).toHaveLength(4);
+      expect(paymentPosts(fetchSpy)).toHaveLength(0);
+    },
+  );
+
+  it.each(['manual', 'closed'] as const)('cleans fresh recovery only after a definitive %s GET', async (source) => {
+    const fetchSpy = makeFetch([() => fail(400, 'BOOKING_NOT_FOUND'), () => fail(404, 'BOOKING_NOT_FOUND')]);
+    const fallback = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation((url, init) => url.endsWith('/payment') && init?.method === 'POST'
+      ? Promise.resolve(source === 'closed' ? fail(422, 'HOLD_EXPIRED') : fail(404, 'BOOKING_NOT_FOUND'))
+      : fallback(url, init));
+    const marker = `toursflow:pix-attempt:v1:${window.location.pathname}`;
+    const dismiss = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    render(<BookingSelector departures={[available]} onRecoveryDismissed={dismiss} />);
+    await bookAndOpenPix();
+    fireEvent.click(screen.getByRole('button', { name: /pagar com pix/i }));
+    await flush();
+    if (source === 'manual') {
+      fireEvent.click(screen.getByRole('button', { name: 'Verificar pagamento' }));
+      await flush();
+    }
+
+    expect(window.sessionStorage.getItem(marker)).not.toBeNull();
+    expect(dismiss).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Verificar pagamento' }));
+    await flush();
+    expect(window.sessionStorage.getItem(marker)).toBeNull();
+    expect(statusGets(fetchSpy)).toHaveLength(2);
+    expect(paymentPosts(fetchSpy)).toHaveLength(1);
+  });
+
+  it('keeps replay conflict available for GET verification with the same saved key', async () => {
+    saveRecovery({ bookingId: BOOKING_ID, paymentIdempotencyKey: SAVED_KEY });
+    const fetchSpy = makeFetch([() => ok(view(null)), () => ok(view('paid', false))]);
+    const fallback = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation((url, init) => url.endsWith('/payment') && init?.method === 'POST'
+      ? Promise.resolve(fail(409, 'PAYMENT_IDEMPOTENCY_CONFLICT'))
+      : fallback(url, init));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    render(<BookingSelector departures={[]} tourSlug={TOUR_SLUG} />);
+    await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Recuperar Pix' }));
+    await flush();
+    expect(screen.queryByRole('button', { name: /gerar pix|recuperar pix/i })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Verificar pagamento' }));
+    await flush();
+
+    expect(screen.getByRole('heading', { name: 'Pagamento recebido' })).toBeTruthy();
+    expect(savedRecovery().paymentIdempotencyKey).toBe(SAVED_KEY);
+    expect(statusGets(fetchSpy)).toHaveLength(2);
+    expect(paymentPosts(fetchSpy)).toHaveLength(1);
+    expect(paymentPosts(fetchSpy)[0][1].headers['Idempotency-Key']).toBe(SAVED_KEY);
+    expect(bookingPosts(fetchSpy)).toHaveLength(0);
+  });
+
+  it('keeps the payment screen and GET verification when a registry key rotation cannot be saved', async () => {
+    saveRecovery({ bookingId: BOOKING_ID, paymentIdempotencyKey: SAVED_KEY });
+    const fetchSpy = makeFetch([() => ok(view('failed')), () => ok(view('paid', false))]);
+    vi.stubGlobal('fetch', fetchSpy);
+
+    render(<BookingSelector departures={[]} tourSlug={TOUR_SLUG} />);
+    await flush();
+    const storage = window.sessionStorage;
+    const write = vi.fn(() => { throw new DOMException('Storage quota exceeded', 'QuotaExceededError'); });
+    vi.stubGlobal('sessionStorage', { getItem: storage.getItem.bind(storage), setItem: write });
+    fireEvent.click(screen.getByRole('button', { name: 'Gerar novo Pix' }));
+    await flush();
+    vi.stubGlobal('sessionStorage', storage);
+
+    expect(write).toHaveBeenCalledWith(BOOKING_RECOVERY_STORAGE_KEY, expect.any(String));
+
+    expect(savedRecovery().paymentIdempotencyKey).toBe(SAVED_KEY);
+    expect(screen.getByText(/não foi possível guardar a.*tentativa/i)).toBeTruthy();
+    expect(screen.getByText('Não foi possível confirmar este pagamento.')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Verificar pagamento' }));
+    await flush();
+
+    expect(screen.getByRole('heading', { name: 'Pagamento recebido' })).toBeTruthy();
+    expect(savedRecovery().paymentIdempotencyKey).toBe(SAVED_KEY);
+    expect(statusGets(fetchSpy)).toHaveLength(2);
+    expect(paymentPosts(fetchSpy)).toHaveLength(0);
+    expect(bookingPosts(fetchSpy)).toHaveLength(0);
+  });
+
+  it.each([true, false])('uses an expired marker only for the registry booking it belongs to (%s)', async (sameBooking) => {
+    saveRecovery({ bookingId: BOOKING_ID });
+    const bookingId = sameBooking ? BOOKING_ID : 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    window.sessionStorage.setItem(`toursflow:pix-attempt:v1:${window.location.pathname}`,
+      JSON.stringify({ bookingId, idempotencyKey: SAVED_KEY }));
+    const expired = new Date(Date.now() - 60_000).toISOString();
+    const fetchSpy = makeFetch([() => ok(view(null, false, expired)), () => ok(view('paid', false))]);
+    vi.stubGlobal('fetch', fetchSpy);
+
+    render(<BookingSelector departures={[]} tourSlug={TOUR_SLUG} />);
+    await flush();
+
+    if (sameBooking) {
+      expect(screen.queryByRole('button', { name: 'Fazer outra reserva' })).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Verificar pagamento' }));
+      await flush();
+      expect(screen.getByRole('heading', { name: 'Pagamento recebido' })).toBeTruthy();
+      expect(statusGets(fetchSpy)).toHaveLength(2);
+    } else {
+      expect(screen.getByRole('button', { name: 'Fazer outra reserva' })).toBeTruthy();
+      expect(statusGets(fetchSpy)).toHaveLength(1);
+    }
+    expect(paymentPosts(fetchSpy)).toHaveLength(0);
+    expect(bookingPosts(fetchSpy)).toHaveLength(0);
+  });
+
+  it('replays the registry key ahead of a different route-marker key for the same booking', async () => {
+    saveRecovery({ bookingId: BOOKING_ID, paymentIdempotencyKey: SAVED_KEY });
+    window.sessionStorage.setItem(`toursflow:pix-attempt:v1:${window.location.pathname}`,
+      JSON.stringify({ bookingId: BOOKING_ID, idempotencyKey: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }));
+    const fetchSpy = makeFetch([() => ok(view(null))]);
+    vi.stubGlobal('fetch', fetchSpy);
+
+    render(<BookingSelector departures={[]} tourSlug={TOUR_SLUG} />);
+    await flush();
+    expect(paymentPosts(fetchSpy)).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Recuperar Pix' }));
+    await flush();
+    const posts = paymentPosts(fetchSpy);
+    expect(posts).toHaveLength(1);
+    expect(posts[0][1].headers['Idempotency-Key']).toBe(SAVED_KEY);
+    expect(bookingPosts(fetchSpy)).toHaveLength(0);
+  });
+
+  it.each(['registry', 'marker-only', 'registry with unrelated marker'])(
+    'dismisses %s recovery on BOOKING_NOT_FOUND and clears only its matching route marker',
+    async (source) => {
+      if (source !== 'marker-only') saveRecovery({ bookingId: BOOKING_ID });
+      const marker = `toursflow:pix-attempt:v1:${window.location.pathname}`;
+      const unrelated = source === 'registry with unrelated marker';
+      const bookingId = unrelated ? 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' : BOOKING_ID;
+      const original = JSON.stringify({ bookingId, idempotencyKey: SAVED_KEY });
+      const otherRoute = 'toursflow:pix-attempt:v1:/outro-passeio';
+      window.sessionStorage.setItem(marker, original);
+      window.sessionStorage.setItem(otherRoute, original);
+      const fetchSpy = makeFetch([() => fail(404, 'BOOKING_NOT_FOUND')]);
+      const dismiss = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
+
+      render(<BookingSelector departures={[]} tourSlug={TOUR_SLUG} onRecoveryDismissed={dismiss} />);
+      await flush();
+
+      expect(window.sessionStorage.getItem(marker)).toBe(unrelated ? original : null);
+      expect(window.sessionStorage.getItem(otherRoute)).toBe(original);
+      expect(savedRecovery()).toBeNull();
+      expect(dismiss).toHaveBeenCalledTimes(1);
+      if (!unrelated) expect(screen.getByText(/nenhuma saída programada/i)).toBeTruthy();
+      expect(paymentPosts(fetchSpy)).toHaveLength(0);
+    },
+  );
+
+  it.each(['registry', 'marker-only'])('dismisses %s when a subsequent status check returns BOOKING_NOT_FOUND', async (source) => {
+    if (source === 'registry') saveRecovery({ bookingId: BOOKING_ID, paymentIdempotencyKey: SAVED_KEY });
+    const marker = `toursflow:pix-attempt:v1:${window.location.pathname}`;
+    window.sessionStorage.setItem(marker, JSON.stringify({ bookingId: BOOKING_ID, idempotencyKey: SAVED_KEY }));
+    const fetchSpy = makeFetch([() => ok(view(null)), () => fail(404, 'BOOKING_NOT_FOUND')]);
+    const dismiss = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    render(<BookingSelector departures={[]} tourSlug={TOUR_SLUG} onRecoveryDismissed={dismiss} />);
+    await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Verificar pagamento' }));
+    await flush();
+
+    expect(window.sessionStorage.getItem(marker)).toBeNull();
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(paymentPosts(fetchSpy)).toHaveLength(0);
+  });
+
+  it.each(['failed', 'refunded', 'partially_refunded'] as const)(
+    'exits marker-only %s recovery to the catalog fallback on request',
+    async (status) => {
+      const originalPath = window.location.pathname;
+      window.history.replaceState(null, '', pathname.current);
+      try {
+        const marker = `toursflow:pix-attempt:v1:${pathname.current}`;
+        const original = JSON.stringify({ bookingId: BOOKING_ID, idempotencyKey: SAVED_KEY });
+        window.sessionStorage.setItem(marker, original);
+        const expired = new Date(Date.now() - 60_000).toISOString();
+        const fetchSpy = makeFetch([() => ok({
+          ...view(null, false, expired), payment: { status, method: 'pix' },
+        })]);
+        vi.stubGlobal('fetch', fetchSpy);
+
+        render(<BookingRecoveryFallback>404 público</BookingRecoveryFallback>);
+        await flush();
+
+        expect(window.sessionStorage.getItem(marker)).toBe(original);
+        fireEvent.click(screen.getByRole('button', { name: 'Fazer outra reserva' }));
+        expect(screen.getByText('404 público')).toBeTruthy();
+        expect(window.sessionStorage.getItem(marker)).toBeNull();
+        expect(paymentPosts(fetchSpy)).toHaveLength(0);
+      } finally {
+        window.history.replaceState(null, '', originalPath);
+      }
+    },
+  );
+
+  it.each(['pending', 'ambiguous', 'network'] as const)(
+    'preserves marker-only %s recovery without offering another booking',
+    async (outcome) => {
+      const marker = `toursflow:pix-attempt:v1:${window.location.pathname}`;
+      const original = JSON.stringify({ bookingId: BOOKING_ID, idempotencyKey: SAVED_KEY });
+      window.sessionStorage.setItem(marker, original);
+      const fetchSpy = makeFetch([() => {
+        if (outcome === 'network') throw new Error('offline');
+        return ok(view(outcome === 'pending' ? 'pending' : null));
+      }]);
+      const dismiss = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
+
+      render(<BookingSelector departures={[]} tourSlug={TOUR_SLUG} onRecoveryDismissed={dismiss} />);
+      await flush();
+
+      expect(screen.queryByRole('button', { name: 'Fazer outra reserva' })).toBeNull();
+      expect(screen.queryByText(/nenhuma saída programada/i)).toBeNull();
+      expect(window.sessionStorage.getItem(marker)).toBe(original);
+      expect(dismiss).not.toHaveBeenCalled();
+      expect(paymentPosts(fetchSpy)).toHaveLength(0);
+    },
+  );
+
+  it('mounts marker-only recovery through the catalog fallback and replays only on an explicit click', async () => {
+    const originalPath = window.location.pathname;
+    window.history.replaceState(null, '', pathname.current);
+    try {
+      window.sessionStorage.setItem(`toursflow:pix-attempt:v1:${pathname.current}`,
+        JSON.stringify({ bookingId: BOOKING_ID, idempotencyKey: SAVED_KEY }));
+      const fetchSpy = makeFetch([() => ok(view(null))]);
+      vi.stubGlobal('fetch', fetchSpy);
+      render(<BookingRecoveryFallback>404 público</BookingRecoveryFallback>);
+      await flush();
+
+      expect(statusGets(fetchSpy)).toHaveLength(1);
+      expect(screen.queryByText('404 público')).toBeNull();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole('button', { name: 'Recuperar Pix' }));
+      await flush();
+      expect(paymentPosts(fetchSpy).map(([, init]) => init.headers['Idempotency-Key'])).toEqual([SAVED_KEY]);
+      expect(bookingPosts(fetchSpy)).toHaveLength(0);
+    } finally {
+      window.history.replaceState(null, '', originalPath);
+    }
+  });
+
+  it.each(['', 'invalid', '2000-01-01T00:00:00Z'])('keeps legacy failed recovery GET-only with an unusable hold (%s)', async (hold) => {
+    const marker = `toursflow:pix-attempt:v1:${window.location.pathname}`;
+    const original = JSON.stringify({ bookingId: BOOKING_ID, idempotencyKey: SAVED_KEY });
+    window.sessionStorage.setItem(marker, original);
+    const fetchSpy = makeFetch([() => ok(view('failed', false, hold)), () => ok(view('paid', false))]);
+    vi.stubGlobal('fetch', fetchSpy);
+    render(<BookingSelector departures={[]} tourSlug={TOUR_SLUG} />);
+    await flush();
+
+    expect(screen.queryByRole('button', { name: 'Gerar novo Pix' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Verificar pagamento' }));
+    await flush();
+    expect(screen.getByText('Pix recebido')).toBeTruthy();
+    expect(window.sessionStorage.getItem(marker)).toBe(original);
+    expect(statusGets(fetchSpy)).toHaveLength(2);
+    expect(paymentPosts(fetchSpy)).toHaveLength(0);
+  });
+
   it('grava só referências opacas assim que a reserva é criada, e a key ANTES do POST do Pix — nunca PII', async () => {
     const fetchSpy = makeFetch();
     vi.stubGlobal('fetch', fetchSpy);
@@ -252,6 +594,234 @@ describe('BookingSelector — recuperação depois de reload (sem POST automáti
     expect(posts[0][1].headers['Idempotency-Key']).not.toBe(SAVED_KEY);
     expect(savedRecovery().paymentIdempotencyKey).toBe(posts[0][1].headers['Idempotency-Key']);
     expect(bookingPosts(fetchSpy)).toHaveLength(0);
+  });
+
+  it('bloqueia um novo Pix quando a chave da tentativa não pode ser salva', async () => {
+    saveRecovery({ bookingId: BOOKING_ID, paymentIdempotencyKey: SAVED_KEY });
+    const fetchSpy = makeFetch([() => ok(view('failed', false))]);
+    vi.stubGlobal('fetch', fetchSpy);
+    render(<BookingSelector departures={[available]} tourSlug={TOUR_SLUG} />);
+    await flush();
+
+    expect(statusGets(fetchSpy)).toHaveLength(1);
+    expect(paymentPosts(fetchSpy)).toHaveLength(0);
+
+    const storage = window.sessionStorage;
+    const writeSpy = vi.fn((key: string, value: string) => {
+      if (key === BOOKING_RECOVERY_STORAGE_KEY) {
+        throw new DOMException('Storage quota exceeded', 'QuotaExceededError');
+      }
+      storage.setItem(key, value);
+    });
+    vi.stubGlobal('sessionStorage', { getItem: storage.getItem.bind(storage), setItem: writeSpy });
+
+    fireEvent.click(screen.getByRole('button', { name: /gerar novo pix/i }));
+    await flush();
+
+    expect(writeSpy).toHaveBeenCalledWith(BOOKING_RECOVERY_STORAGE_KEY, expect.any(String));
+    expect(paymentPosts(fetchSpy)).toHaveLength(0);
+    expect(screen.getByRole('alert').textContent).toMatch(/não foi possível guardar a tentativa\. nenhum pix foi solicitado/i);
+    expect(savedRecovery().paymentIdempotencyKey).toBe(SAVED_KEY);
+  });
+
+  it('recovers the route marker on the tourSlug path and posts a new key after storage readback', async () => {
+    const markerKey = `toursflow:pix-attempt:v1:${window.location.pathname}`;
+    const original = JSON.stringify({ bookingId: BOOKING_ID, idempotencyKey: SAVED_KEY });
+    window.sessionStorage.setItem(markerKey, original);
+    const storage = window.sessionStorage;
+    const fetchSpy = makeFetch([() => ok(view(null))]);
+    const get = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (url !== `/api/bookings/${BOOKING_ID}/payment` || init?.method !== 'POST') return get(url, init);
+      expect(JSON.parse(storage.getItem(markerKey)!).idempotencyKey).toBe(init.headers['Idempotency-Key']);
+      return ok(view('failed', false));
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    render(<BookingSelector departures={[available]} tourSlug={TOUR_SLUG} />);
+    await flush();
+    expect(statusGets(fetchSpy)).toHaveLength(1);
+    expect(paymentPosts(fetchSpy)).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole('button', { name: /recuperar pix/i }));
+    await flush();
+    expect(paymentPosts(fetchSpy).map(([, init]) => init.headers['Idempotency-Key'])).toEqual([SAVED_KEY]);
+    const retry = screen.getByRole('button', { name: /gerar novo pix/i });
+    const write = vi.fn();
+    vi.stubGlobal('sessionStorage', { getItem: storage.getItem.bind(storage), setItem: write });
+    fireEvent.click(retry);
+    await flush();
+    expect(write).toHaveBeenCalledWith(markerKey, expect.any(String));
+    expect(storage.getItem(markerKey)).toBe(original);
+    expect(paymentPosts(fetchSpy)).toHaveLength(1);
+
+    vi.stubGlobal('sessionStorage', storage);
+    fireEvent.click(retry);
+    await flush();
+    const newKey = JSON.parse(storage.getItem(markerKey)!).idempotencyKey;
+    expect(newKey).toMatch(UUID_RE);
+    expect(newKey).not.toBe(SAVED_KEY);
+    expect(paymentPosts(fetchSpy).map(([, init]) => init.headers['Idempotency-Key'])).toEqual([SAVED_KEY, newKey]);
+    expect(bookingPosts(fetchSpy)).toHaveLength(0);
+  });
+
+  it.each([
+    { outcome: 'restores the previous marker', otherMarker: null },
+    {
+      outcome: 'preserves another reservation’s marker',
+      otherMarker: JSON.stringify({
+        bookingId: '1c858901-8a57-4791-81fe-4c455b099bc9',
+        idempotencyKey: 'a1f4a6c2-2222-4444-8888-0123456789ab',
+      }),
+    },
+  ])('$outcome when a rotated key fails storage readback', async ({ otherMarker }) => {
+    const markerKey = `toursflow:pix-attempt:v1:${window.location.pathname}`;
+    const original = JSON.stringify({ bookingId: BOOKING_ID, idempotencyKey: SAVED_KEY });
+    window.sessionStorage.setItem(markerKey, original);
+    const storage = window.sessionStorage;
+    const originalGet = storage.getItem.bind(storage);
+    const originalSet = storage.setItem.bind(storage);
+    let mismatchRead = false;
+    const fetchSpy = makeFetch([() => ok(view(null))]);
+    const get = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (url === `/api/bookings/${BOOKING_ID}/payment` && init?.method === 'POST') return ok(view('failed', false));
+      return get(url, init);
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    render(<BookingSelector departures={[available]} tourSlug={TOUR_SLUG} />);
+    await flush();
+    fireEvent.click(screen.getByRole('button', { name: /recuperar pix/i }));
+    await flush();
+    expect(paymentPosts(fetchSpy)).toHaveLength(1);
+
+    const write = vi.fn((key: string, value: string) => {
+      originalSet(key, value);
+      if (key === markerKey && value !== original) {
+        if (otherMarker === null) mismatchRead = true;
+        else originalSet(key, otherMarker);
+      }
+    });
+    vi.stubGlobal('sessionStorage', {
+      getItem: vi.fn((key: string) => {
+        if (key === markerKey && mismatchRead) {
+          mismatchRead = false;
+          return null;
+        }
+        return originalGet(key);
+      }),
+      setItem: write,
+    });
+    fireEvent.click(screen.getByRole('button', { name: /gerar novo pix/i }));
+    await flush();
+
+    vi.stubGlobal('sessionStorage', storage);
+    expect(write).toHaveBeenCalledWith(markerKey, expect.not.stringContaining(SAVED_KEY));
+    expect(storage.getItem(markerKey)).toBe(otherMarker ?? original);
+    expect(paymentPosts(fetchSpy)).toHaveLength(1);
+    const previousGets = statusGets(fetchSpy).length;
+    fireEvent.click(screen.getByRole('button', { name: /verificar pagamento/i }));
+    await flush();
+    expect(statusGets(fetchSpy)).toHaveLength(previousGets + 1);
+    expect(paymentPosts(fetchSpy)).toHaveLength(1);
+    expect(storage.getItem(markerKey)).toBe(otherMarker ?? original);
+  });
+
+  it.each(['primary', 'legacy'] as const)('blocks rotation on a stale failed button (%s)', async (path) => {
+    const hold = holdExpiresAt();
+    const markerKey = `toursflow:pix-attempt:v1:${window.location.pathname}`;
+    if (path === 'primary') {
+      saveRecovery({ bookingId: BOOKING_ID, paymentIdempotencyKey: SAVED_KEY });
+    } else {
+      window.sessionStorage.setItem(markerKey, JSON.stringify({ bookingId: BOOKING_ID, idempotencyKey: SAVED_KEY }));
+    }
+    const storage = window.sessionStorage;
+    const key = path === 'primary' ? BOOKING_RECOVERY_STORAGE_KEY : markerKey;
+    const fetchSpy = makeFetch([() => ok(view('failed', false, hold))]);
+    vi.stubGlobal('fetch', fetchSpy);
+    render(<BookingSelector departures={[available]} tourSlug={TOUR_SLUG} />);
+    await flush();
+    const retry = screen.getByRole('button', { name: /gerar novo pix/i });
+    const saved = storage.getItem(key);
+    const write = vi.spyOn(Storage.prototype, 'setItem');
+    try {
+      vi.setSystemTime(Date.parse(hold));
+      fireEvent.click(retry);
+      await flush();
+      expect(write).not.toHaveBeenCalled();
+      expect(storage.getItem(key)).toBe(saved);
+      expect(paymentPosts(fetchSpy)).toHaveLength(0);
+      expect(screen.queryByRole('button', { name: /gerar novo pix/i })).toBeNull();
+      expect(screen.queryByRole('alert')).toBeTruthy();
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it.each(['primary', 'legacy'] as const)('checks the hold again before POST after persistence (%s)', async (path) => {
+    const hold = holdExpiresAt();
+    const storage = window.sessionStorage;
+    const markerKey = `toursflow:pix-attempt:v1:${window.location.pathname}`;
+    if (path === 'primary') {
+      saveRecovery({ bookingId: BOOKING_ID, paymentIdempotencyKey: SAVED_KEY });
+    } else {
+      storage.setItem(markerKey, JSON.stringify({ bookingId: BOOKING_ID, idempotencyKey: SAVED_KEY }));
+    }
+    const fetchSpy = makeFetch([() => ok(view('failed', false, hold))]);
+    vi.stubGlobal('fetch', fetchSpy);
+    render(<BookingSelector departures={[available]} tourSlug={TOUR_SLUG} />);
+    await flush();
+    const key = path === 'primary' ? BOOKING_RECOVERY_STORAGE_KEY : markerKey;
+    const write = vi.fn((name: string, value: string) => {
+      storage.setItem(name, value);
+      if (name === key) vi.setSystemTime(Date.parse(hold));
+    });
+    vi.stubGlobal('sessionStorage', { getItem: storage.getItem.bind(storage), setItem: write });
+    fireEvent.click(screen.getByRole('button', { name: /gerar novo pix/i }));
+    await flush();
+    expect(write).toHaveBeenCalledWith(key, expect.any(String));
+    expect(paymentPosts(fetchSpy)).toHaveLength(0);
+    expect(screen.getByRole('button', { name: /verificar pagamento/i })).toBeTruthy();
+  });
+
+  it('bloqueia um novo Pix sem tourSlug quando o marcador legado não pode ser atualizado', async () => {
+    const fetchSpy = makeFetch([() => ok(view('failed', false))]);
+    vi.stubGlobal('fetch', fetchSpy);
+    render(<BookingSelector departures={[available]} />);
+    await bookAndOpenPix();
+    expect(bookingPosts(fetchSpy)).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole('button', { name: /pagar com pix/i }));
+    await flush();
+
+    const storage = window.sessionStorage;
+    const markerKey = `toursflow:pix-attempt:v1:${window.location.pathname}`;
+    const originalMarker = storage.getItem(markerKey)!;
+    const posts = paymentPosts(fetchSpy);
+    expect(posts).toHaveLength(1);
+    const originalKey = posts[0][1].headers['Idempotency-Key'];
+    expect(JSON.parse(originalMarker)).toEqual({ bookingId: BOOKING_ID, idempotencyKey: originalKey });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(statusGets(fetchSpy)).toHaveLength(1);
+    expect(screen.getByText(/não foi possível confirmar este pagamento/i)).toBeTruthy();
+
+    const writeSpy = vi.fn((key: string, value: string) => {
+      if (key === markerKey && JSON.parse(value).idempotencyKey !== originalKey) {
+        throw new DOMException('Storage quota exceeded', 'QuotaExceededError');
+      }
+      storage.setItem(key, value);
+    });
+    vi.stubGlobal('sessionStorage', { getItem: storage.getItem.bind(storage), setItem: writeSpy });
+
+    fireEvent.click(screen.getByRole('button', { name: /gerar novo pix/i }));
+    await flush();
+
+    expect(paymentPosts(fetchSpy)).toHaveLength(1);
+    expect(writeSpy).toHaveBeenCalledWith(markerKey, expect.any(String));
+    expect(screen.getByRole('alert').textContent).toMatch(/não foi possível guardar a tentativa\. nenhum pix foi solicitado/i);
+    expect(storage.getItem(markerKey)).toBe(originalMarker);
   });
 
   it('erro de rede no GET: mantém a referência, não cria nada, e "Verificar novamente" (GET) recupera', async () => {
@@ -911,7 +1481,9 @@ describe('BookingSelector — recuperação depois de reload (sem POST automáti
 
     it('J: pending (QR válido ou já em reconciliação) nunca ganha "Fazer outra reserva"', async () => {
       await recover(view('pending', true, pastHold()));
-      expect(screen.getByTestId('pix-copy-paste')).toBeTruthy();
+      // Hold vencido: QR some e o status fica em reconciliação, sem liberar
+      // outra reserva enquanto o pagamento ainda consta pendente.
+      expect(screen.getByText(/verificando pagamento/i)).toBeTruthy();
       expect(screen.queryByRole('button', { name: /fazer outra reserva/i })).toBeNull();
       cleanup();
 

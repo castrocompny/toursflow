@@ -1,8 +1,9 @@
 import 'server-only';
 import type { NauticFlowBookingPaymentView, NauticFlowPaymentAttempt } from '@/types/payment';
-import type { NauticFlowBookingPaymentView, NauticFlowPaymentCreation } from '@/types/payment';
 import { PaymentApiError, isKnownPaymentErrorCode } from './payment-errors';
 import { getPaymentErrorMessage } from './payment-error-messages';
+import { isBookingPayable } from './booking-payability';
+import { isStrictIsoTimestamp } from './iso-timestamp';
 
 /**
  * Único ponto que fala com o payment endpoint do NauticFlow. Lê
@@ -13,8 +14,6 @@ import { getPaymentErrorMessage } from './payment-error-messages';
  * reserva (`bookingId`) — o ToursFlow não é e nunca foi autoridade de
  * preço. Nunca faz fallback para sucesso simulado.
  */
-
-const TIMEOUT_MS = 8000;
 
 interface NauticFlowPaymentSuccessEnvelope<T> {
   data: T;
@@ -78,7 +77,6 @@ async function callNauticFlow<T>(
   }
 
   const success = responseBody as NauticFlowPaymentSuccessEnvelope<T> | null;
-  const success = responseBody as { data?: T } | null;
   if (!success?.data) {
     throw new PaymentApiError(503, 'PAYMENT_SERVICE_UNAVAILABLE', 'Resposta inesperada do serviço de pagamento.');
   }
@@ -109,11 +107,6 @@ export async function createNauticFlowPayment(
   const url = `${baseUrl}/api/marketplace/bookings/${bookingId}/payment`;
 
   return callNauticFlow<NauticFlowPaymentAttempt>(
-): Promise<NauticFlowPaymentCreation> {
-  const { baseUrl, secret } = requireConfig();
-  const url = `${baseUrl}/api/marketplace/bookings/${bookingId}/payment`;
-
-  return callNauticFlow<NauticFlowPaymentCreation>(
     'POST',
     url,
     secret,
@@ -134,25 +127,19 @@ export async function getNauticFlowBookingStatus(
   const { baseUrl, secret } = requireConfig();
   const url = `${baseUrl}/api/marketplace/bookings/${bookingId}`;
 
-  return callNauticFlow<NauticFlowBookingPaymentView>('GET', url, secret, {
+  const view = await callNauticFlow<NauticFlowBookingPaymentView>('GET', url, secret, {
     'X-ToursFlow-Client-Key': clientKey,
   });
-}
-
-/**
- * Junta a tentativa do POST com a view autoritativa do GET feito logo em
- * seguida. Status/booking/valores vêm sempre do GET; o Pix da tentativa só
- * entra como fallback quando o GET não trouxe QR (ex.: falha pontual ao
- * reconsultar o QR no Asaas), o pagamento ainda está `pending` e o hold
- * ainda vale pelo relógio do servidor — nunca reexibe QR de hold vencido.
- */
-export function mergePaymentAttemptIntoView(
-  attempt: NauticFlowPaymentAttempt,
-  view: NauticFlowBookingPaymentView,
-  now: number = Date.now(),
-): NauticFlowBookingPaymentView {
-  const payment = view.payment ?? { status: attempt.status, method: attempt.paymentMethod };
-  const holdStillValid = Boolean(view.holdExpiresAt) && new Date(view.holdExpiresAt).getTime() > now;
-  const pix = view.pix ?? (payment.status === 'pending' && holdStillValid ? attempt.pix : undefined);
-  return { ...view, payment, pix };
+  if (view.bookingId !== bookingId) {
+    const code = 'PAYMENT_SERVICE_UNAVAILABLE';
+    throw new PaymentApiError(503, code, getPaymentErrorMessage(code));
+  }
+  const { pix, ...booking } = view;
+  const pixExpiry = pix?.expirationDate;
+  const now = Date.now();
+  if (view.payment?.status === 'pending' && isBookingPayable(view, now)
+    && typeof pix?.payload === 'string' && pix.payload.trim().length > 0
+    && (pix.encodedImage === undefined || typeof pix.encodedImage === 'string')
+    && (pixExpiry === null || (isStrictIsoTimestamp(pixExpiry) && Date.parse(pixExpiry) > now))) return view;
+  return booking;
 }
