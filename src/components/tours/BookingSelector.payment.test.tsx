@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Departure } from '@/types';
 
@@ -114,14 +114,22 @@ async function flush() {
   });
 }
 
-function fillAndReview() {
-  const departureButton = screen.getAllByRole('button').find((el) => el.getAttribute('aria-pressed') !== null)!;
+// CPF de teste público com checksum válido — não pertence a ninguém real.
+const TEST_CPF = '111.444.777-35';
+
+function fillCustomerForm(cpf: string) {
+  const departureButton = within(screen.getByRole('list')).getAllByRole('button').find((el) => el.getAttribute('aria-pressed') !== null)!;
   fireEvent.click(departureButton);
   fireEvent.click(screen.getByRole('button', { name: /continuar reserva/i }));
   fireEvent.change(screen.getByLabelText(/nome completo/i), { target: { value: 'Turista Teste' } });
   fireEvent.change(screen.getByLabelText(/e-mail/i), { target: { value: 'turista@example.com' } });
   fireEvent.change(screen.getByLabelText(/telefone/i), { target: { value: '11912345678' } });
+  fireEvent.change(screen.getByLabelText(/^cpf/i), { target: { value: cpf } });
   fireEvent.click(screen.getByRole('button', { name: /revisar reserva/i }));
+}
+
+function fillAndReview() {
+  fillCustomerForm(TEST_CPF);
 }
 
 describe('BookingSelector — integração do fluxo de pagamento (PAYMENTS_UI_ENABLED mockada true)', () => {
@@ -187,6 +195,39 @@ describe('BookingSelector — integração do fluxo de pagamento (PAYMENTS_UI_EN
     expect(paymentPostCalls(fetchSpy)).toHaveLength(1);
   });
 
+  /**
+   * Codex review (30/09/2026, HIGH): booking criado + falha ao criar o Pix
+   * não pode deixar o turista preso. Cada resposta do POST/GET de
+   * pagamento é programada em fila; o resto segue `makeRoutedFetch`.
+   */
+  function makeScriptedFetch(script: { post?: Array<() => unknown>; get?: Array<() => unknown> }) {
+    const posts = [...(script.post ?? [])];
+    const gets = [...(script.get ?? [])];
+    const base = makeRoutedFetch();
+    return vi.fn(async (url: string, init?: any) => {
+      const method = init?.method ?? 'GET';
+      if (url === `/api/bookings/${BOOKING_ID}/payment` && method === 'POST' && posts.length) return posts.shift()!();
+      if (url === `/api/bookings/${BOOKING_ID}/payment` && method === 'GET' && gets.length) return gets.shift()!();
+      return base(url, init);
+    });
+  }
+
+  const ok = (data: unknown, status = 200) => () => ({ ok: true, status, json: async () => ({ data }) });
+  const fail = (status: number, code: string) => () => ({ ok: false, status, json: async () => ({ error: { code } }) });
+  const networkDown = () => () => Promise.reject(new TypeError('Failed to fetch'));
+
+  function bookingPostCalls(fetchSpy: ReturnType<typeof vi.fn>) {
+    return fetchSpy.mock.calls.filter(([url, init]) => url === '/api/bookings' && init?.method === 'POST');
+  }
+  function paymentCalls(fetchSpy: ReturnType<typeof vi.fn>, method: 'POST' | 'GET') {
+    return fetchSpy.mock.calls.filter(
+      ([url, init]) => url === `/api/bookings/${BOOKING_ID}/payment` && (init?.method ?? 'GET') === method,
+    );
+  }
+
+  async function reachPixStep(fetchSpy: ReturnType<typeof vi.fn>) {
+    vi.stubGlobal('fetch', fetchSpy);
+    render(<BookingSelector departures={[available]} />);
   it('após recarregar com Pix de resultado incerto, consulta a reserva original sem enviar outro POST', async () => {
     const fetchSpy = makeRoutedFetch({ uncertainPayment: true });
     let storedAtPost: unknown;
@@ -209,6 +250,191 @@ describe('BookingSelector — integração do fluxo de pagamento (PAYMENTS_UI_EN
     await flush();
     fireEvent.click(screen.getByRole('button', { name: /pagar com pix/i }));
     await flush();
+  }
+
+  it('POST do Pix falha (503 ambíguo): retry reaproveita bookingId e a MESMA key, sem novo booking, e segue até o voucher', async () => {
+    const fetchSpy = makeScriptedFetch({ post: [fail(503, 'PAYMENT_SERVICE_UNAVAILABLE')] });
+    await reachPixStep(fetchSpy);
+
+    expect(screen.getByRole('alert').textContent).toMatch(/indisponível/i);
+    expect(screen.getByText(/sua reserva continua guardada/i)).toBeTruthy();
+    const firstKey = paymentCalls(fetchSpy, 'POST')[0][1].headers['Idempotency-Key'];
+
+    fireEvent.click(screen.getByRole('button', { name: /tentar gerar pix novamente/i }));
+    await flush();
+
+    const posts = paymentCalls(fetchSpy, 'POST');
+    expect(posts).toHaveLength(2);
+    expect(posts[1][0]).toBe(`/api/bookings/${BOOKING_ID}/payment`);
+    expect(posts[1][1].headers['Idempotency-Key']).toBe(firstKey); // replay, nunca cobrança nova
+    expect(bookingPostCalls(fetchSpy)).toHaveLength(1);
+    expect(screen.getByText(/pague com pix/i)).toBeTruthy();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(screen.getByText(/pagamento recebido/i)).toBeTruthy();
+    expect(bookingPostCalls(fetchSpy)).toHaveLength(1);
+  });
+
+  it('erro de rede na criação pode ser tentado de novo; clique repetido não duplica o POST', async () => {
+    const fetchSpy = makeScriptedFetch({ post: [networkDown()] });
+    await reachPixStep(fetchSpy);
+
+    const retry = screen.getByRole('button', { name: /tentar gerar pix novamente/i });
+    await act(async () => {
+      fireEvent.click(retry);
+      fireEvent.click(retry);
+      fireEvent.click(retry);
+    });
+    await flush();
+
+    expect(paymentCalls(fetchSpy, 'POST')).toHaveLength(2); // original + UM retry
+    expect(screen.getByText(/pague com pix/i)).toBeTruthy();
+  });
+
+  it('PAYMENT_ALREADY_ACTIVE: não tenta criar outro; "Verificar pagamento" (GET) reaproveita o Pix ativo', async () => {
+    const fetchSpy = makeScriptedFetch({ post: [fail(409, 'PAYMENT_ALREADY_ACTIVE')], get: [ok(paymentView('pending'))] });
+    await reachPixStep(fetchSpy);
+
+    expect(screen.getByRole('alert').textContent).toMatch(/já existe um pagamento em andamento/i);
+    expect(screen.queryByRole('button', { name: /tentar gerar pix novamente/i })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /verificar pagamento/i }));
+    await flush();
+
+    expect(screen.getByTestId('pix-copy-paste').textContent).toBe('codigo-pix-teste');
+    expect(paymentCalls(fetchSpy, 'POST')).toHaveLength(1);
+    expect(bookingPostCalls(fetchSpy)).toHaveLength(1);
+  });
+
+  it('HOLD_EXPIRED com tentativa anterior ainda pendente (sem QR): GET automático (leitura), nunca nova cobrança, só "Verificar pagamento"', async () => {
+    const pendingNoPix = { ...paymentView('pending'), pix: undefined };
+    const fetchSpy = makeScriptedFetch({ post: [fail(422, 'HOLD_EXPIRED')], get: [ok(pendingNoPix), ok(pendingNoPix)] });
+    await reachPixStep(fetchSpy);
+    await flush();
+
+    // Pagamento anterior ainda pendente: ambíguo — nunca oferece saída nem retry.
+    expect(screen.getByRole('alert').textContent).toMatch(/tempo da sua reserva expirou/i);
+    expect(screen.queryByRole('button', { name: /tentar gerar pix novamente/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /fazer outra reserva/i })).toBeNull();
+    expect(paymentCalls(fetchSpy, 'GET')).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole('button', { name: /verificar pagamento/i }));
+    await flush();
+
+    expect(paymentCalls(fetchSpy, 'GET')).toHaveLength(2);
+    expect(paymentCalls(fetchSpy, 'POST')).toHaveLength(1);
+  });
+
+  it('HOLD_EXPIRED sem nenhuma tentativa: reserva encerrada com "Fazer outra reserva" (sem retry, sem POST extra)', async () => {
+    const noPayment = { ...paymentView('pending'), payment: null, pix: undefined };
+    const fetchSpy = makeScriptedFetch({ post: [fail(422, 'HOLD_EXPIRED')], get: [ok(noPayment)] });
+    await reachPixStep(fetchSpy);
+    await flush();
+
+    expect(screen.getByText(/o prazo desta reserva expirou/i)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /gerar novo pix/i })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /fazer outra reserva/i }));
+
+    expect(screen.getByRole('button', { name: /continuar reserva/i })).toBeTruthy();
+    expect(paymentCalls(fetchSpy, 'POST')).toHaveLength(1);
+    expect(bookingPostCalls(fetchSpy)).toHaveLength(1);
+  });
+
+  it('erro não recuperável (CUSTOMER_DOCUMENT_REQUIRED): só a mensagem, nenhuma ação que crie algo', async () => {
+    const fetchSpy = makeScriptedFetch({ post: [fail(422, 'CUSTOMER_DOCUMENT_REQUIRED')] });
+    await reachPixStep(fetchSpy);
+
+    expect(screen.getByRole('alert').textContent).toMatch(/cpf/i);
+    expect(screen.queryByRole('button', { name: /tentar gerar pix novamente/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /verificar pagamento/i })).toBeNull();
+  });
+
+  it('failed confirmado pelo servidor: "Gerar novo Pix" usa o mesmo booking com Idempotency-Key NOVA', async () => {
+    const failedView = { ...paymentView('pending'), payment: { status: 'failed', method: 'pix' }, pix: undefined };
+    const fetchSpy = makeScriptedFetch({ get: [ok(failedView)] });
+    await reachPixStep(fetchSpy);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(screen.getByText(/não foi possível confirmar este pagamento/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /gerar novo pix/i }));
+    await flush();
+
+    const posts = paymentCalls(fetchSpy, 'POST');
+    expect(posts).toHaveLength(2);
+    expect(posts[1][1].headers['Idempotency-Key']).toMatch(UUID_RE);
+    expect(posts[1][1].headers['Idempotency-Key']).not.toBe(posts[0][1].headers['Idempotency-Key']);
+    expect(bookingPostCalls(fetchSpy)).toHaveLength(1);
+    expect(screen.getByText(/pague com pix/i)).toBeTruthy();
+  });
+
+  /**
+   * Codex review (02/10/2026, [medium]): com Pix ligado, o CPF é exigido
+   * ANTES de criar a reserva — o NauticFlow só exige no Pix, e a reserva
+   * já criada não tem como corrigir o CPF.
+   */
+  it('Pix ON: campo CPF é obrigatório (rótulo + aria-required)', () => {
+    vi.stubGlobal('fetch', makeRoutedFetch());
+    render(<BookingSelector departures={[available]} />);
+    const departureButton = within(screen.getByRole('list')).getAllByRole('button').find((el) => el.getAttribute('aria-pressed') !== null)!;
+    fireEvent.click(departureButton);
+    fireEvent.click(screen.getByRole('button', { name: /continuar reserva/i }));
+
+    const cpf = screen.getByLabelText(/^cpf/i);
+    expect(cpf.getAttribute('aria-required')).toBe('true');
+    expect(screen.getByText(/obrigatório para pagar com pix/i)).toBeTruthy();
+    expect(screen.queryByText(/\(opcional\)/i)).toBeNull();
+  });
+
+  it.each([
+    ['vazio', ''],
+    ['inválido', '123.456.789-00'],
+  ])('Pix ON + CPF %s: não avança para a revisão e nunca chama /api/bookings', (_label, cpf) => {
+    const fetchSpy = makeRoutedFetch();
+    vi.stubGlobal('fetch', fetchSpy);
+    render(<BookingSelector departures={[available]} />);
+
+    fillCustomerForm(cpf);
+
+    expect(screen.queryByRole('button', { name: /confirmar reserva/i })).toBeNull();
+    expect(screen.getByRole('button', { name: /revisar reserva/i })).toBeTruthy();
+    expect(screen.getByText(/cpf/i, { selector: '#customer-cpf-error' })).toBeTruthy();
+    expect(bookingPostCalls(fetchSpy)).toHaveLength(0);
+  });
+
+  it('Pix ON + CPF válido: cria UMA reserva com o CPF só em dígitos; duplo clique não duplica', async () => {
+    const fetchSpy = makeRoutedFetch();
+    vi.stubGlobal('fetch', fetchSpy);
+    render(<BookingSelector departures={[available]} />);
+    fillAndReview();
+
+    const confirm = screen.getByRole('button', { name: /confirmar reserva/i });
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    await flush();
+
+    expect(bookingPostCalls(fetchSpy)).toHaveLength(1);
+    const sent = JSON.parse(bookingPostCalls(fetchSpy)[0][1].body);
+    expect(sent.customer.cpf).toBe('11144477735');
+  });
+
+  it('defesa residual: CUSTOMER_DOCUMENT_REQUIRED do backend mostra erro coerente, sem nova reserva, nova cobrança ou ação enganosa', async () => {
+    const fetchSpy = makeScriptedFetch({ post: [fail(422, 'CUSTOMER_DOCUMENT_REQUIRED')] });
+    await reachPixStep(fetchSpy);
+
+    expect(screen.getByRole('alert').textContent).toMatch(/cpf não pode ser corrigido nela/i);
+    expect(screen.queryByRole('button', { name: /tentar gerar pix novamente/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /gerar novo pix/i })).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(bookingPostCalls(fetchSpy)).toHaveLength(1);
+    expect(paymentCalls(fetchSpy, 'POST')).toHaveLength(1);
     expect(paymentPostCalls(fetchSpy)).toHaveLength(1);
     expect(paymentPostCalls(fetchSpy)[0][1].headers['Idempotency-Key']).toMatch(UUID_RE);
 
@@ -263,3 +489,4 @@ describe('BookingSelector — integração do fluxo de pagamento (PAYMENTS_UI_EN
     ]);
   });
 });
+
